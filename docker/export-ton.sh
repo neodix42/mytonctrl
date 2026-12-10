@@ -48,7 +48,7 @@ cp -aL -- "$bin_dir/." "$stage_dir/bin/"
 cp -aL -- "$fift_dir/." "$stage_dir/fift/"
 cp -aL -- "$smartcont_dir/." "$stage_dir/smartcont/"
 
-# Relative paths, file contents and permissions identify a release. Neither
+# Relative paths, contents and source permissions identify a release. Neither
 # timestamps nor the human-readable image reference change its identity.
 (
     cd "$stage_dir"
@@ -79,8 +79,11 @@ if [ -e "$release_dir" ] || [ -L "$release_dir" ]; then
     else
         rm -f -- "$release_dir/image-ref"
     fi
+    # Older releases kept mktemp's mode and any root-only source permissions.
+    chmod -R a+rX -- "$release_dir"
     rm -rf -- "$stage_dir"
 else
+    chmod -R a+rX -- "$stage_dir"
     mv -- "$stage_dir" "$release_dir"
 fi
 stage_dir=

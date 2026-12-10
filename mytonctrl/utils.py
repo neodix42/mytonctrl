@@ -10,14 +10,7 @@ import typing
 
 import psutil
 
-from mypylib.mypylib import bcolors, parse
-
-
-def is_container() -> bool:
-    """Identify the controller image even when a login shell drops its environment."""
-    return os.getenv("MYTONCTRL_CONTAINER") == "1" or os.path.isfile(
-        "/etc/mytonctrl-container"
-    )
+from mypylib.mypylib import bcolors, is_container as is_container, parse
 
 
 def container_initialization_complete(ton) -> bool:

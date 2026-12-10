@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from modules.general import GeneralModule
-from mypylib.mypylib import Dict
+from mypylib.mypylib import Dict, run_as_root
 from mytoncore import telemetry
 from mytoncore.models import Paths
 from mytonctrl import utils
@@ -78,18 +78,23 @@ def test_telemetry_reports_package_commit_without_git(container, monkeypatch):
     assert data["gitHashes"] == {"mytonctrl": "controller-commit", "validator": "ton-commit"}
 
 
-def test_installer_events_preserve_environment_and_target_user_home(container, monkeypatch):
+def test_installer_events_use_runtime_user_and_inherit_environment(container, monkeypatch):
     monkeypatch.setenv("PUBLIC_IP", "192.0.2.10")
-    monkeypatch.setattr(settings.pwd, "getpwnam", lambda user: SimpleNamespace(pw_dir="/home/operator"))
     calls = []
-    monkeypatch.setattr(settings.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
-    settings._run_as_installer_user("operator", ["/opt/venv/bin/python", "-m", "mytoncore", "-e", "enableVC"])
-    args, kwargs = calls[0]
-    assert args[:5] == ["su", "-p", "-s", "/bin/sh", "operator"]
-    assert kwargs["env"]["PUBLIC_IP"] == "192.0.2.10"
-    assert kwargs["env"]["HOME"] == "/home/operator"
-    assert kwargs["env"]["XDG_DATA_HOME"] == "/home/operator/.local/share"
-    assert kwargs["check"] is True
+    monkeypatch.setattr(settings.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs, os.environ["PUBLIC_IP"])))
+    args = ["/opt/venv/bin/python", "-m", "mytoncore", "-e", "enableVC"]
+    settings._run_as_installer_user("validator", args)
+    assert calls == [(args, {"check": True}, "192.0.2.10")]
+
+
+def test_container_service_commands_skip_privilege_escalation(container, monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr("mypylib.mypylib.shutil.which", forbidden)
+    calls = []
+    monkeypatch.setattr(subprocess, "call", lambda args: calls.append(args) or 0)
+    args = ["systemctl", "restart", "mytoncore"]
+    assert run_as_root(args) == 0
+    assert calls == [args]
 
 
 def test_failed_container_installer_event_aborts_initialization(container):
@@ -98,15 +103,10 @@ def test_failed_container_installer_event_aborts_initialization(container):
     assert error.value.returncode == 23
 
 
-def test_node_ownership_does_not_recurse_into_controller_state(container, monkeypatch, tmp_path):
+def test_node_setup_leaves_ownership_to_volume_init(container, monkeypatch, tmp_path):
     paths = InstallerPaths(ton_work_dir=str(tmp_path / "ton-work") + "/")
-    work = Path(paths.ton_work_dir)
-    work.mkdir()
-    (work / "log").write_text("initial validator log")
-    (work / "log.1").write_text("rotated validator log")
-    (work / "logs").mkdir()
     ctx = SimpleNamespace(
-        only_mtc=False, validator_user="validator", user="operator", paths=paths,
+        only_mtc=False, validator_user="validator", user="validator", paths=paths,
         archive_ttl=None, state_ttl=None, mode="validator", add_shard=None,
         public_ip="192.0.2.10", ports=SimpleNamespace(validator=30000), dump=False, archive_blocks=None,
     )
@@ -121,13 +121,8 @@ def test_node_ownership_does_not_recurse_into_controller_state(container, monkey
 
     monkeypatch.setattr(settings.subprocess, "run", run)
     settings.FirstNodeSettings(SimpleNamespace(add_log=lambda *args: None), ctx)
-    assert ["chown", "validator:validator", paths.ton_work_dir] in commands
-    ownership = next(command for command in commands if command[:3] == ["chown", "-R", "validator:validator"])
-    assert ownership[3:] == [paths.ton_db_dir]
-    log_ownership = next(command for command in commands
-                         if command[:3] == ["chown", "validator:validator", paths.keys_dir])
-    assert sorted(log_ownership[3:]) == [str(work / "log"), str(work / "log.1")]
-    assert ["chown", "-R", "validator:validator", paths.ton_work_dir] not in commands
+    assert len(commands) == 1
+    assert commands[0][0] == paths.validator_app_path
 
 
 @pytest.mark.parametrize("affinity,quota,threads", [
@@ -243,7 +238,7 @@ def test_ton_storage_uses_mounted_executable_without_building(container, monkeyp
     monkeypatch.setattr(ton_storage, "GetConfig", lambda path: mconfig if path == "controller.db" else Dict())
     monkeypatch.setattr(ton_storage, "SetConfig", lambda *args, **kwargs: None)
     monkeypatch.setattr(ton_storage, "get_package_resource_path", forbidden)
-    monkeypatch.setattr(ton_storage.os, "makedirs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ton_storage.Path, "mkdir", lambda *args, **kwargs: None)
     monkeypatch.setattr(ton_storage.time, "sleep", lambda *args: None)
     monkeypatch.setattr(ton_storage, "get_own_ip", lambda: "192.0.2.10")
     commands = []
@@ -252,7 +247,7 @@ def test_ton_storage_uses_mounted_executable_without_building(container, monkeyp
     monkeypatch.setattr(ton_storage, "add2systemd", lambda **kwargs: services.append(kwargs))
     ton_storage.enable_ton_storage("operator", "controller.db", "global.json", "/usr/src")
     assert services[0]["start"].startswith(str(executable) + " ")
-    assert all(args[0] in ("chown", "systemctl") for args in commands)
+    assert all(args[0] == "systemctl" for args in commands)
 
 
 def test_backup_restore_honors_public_ip_and_aborts_on_failure(container, monkeypatch, tmp_path):
@@ -288,7 +283,7 @@ def restore_command(tmp_path):
     script.write_text(contents)
     commands = tmp_path / "bin"
     commands.mkdir()
-    for name, exit_code in (("systemctl", 1), ("chown", 0)):
+    for name, exit_code in (("systemctl", 1), ("chown", 23)):
         executable = commands / name
         record = 'printf "%s\\n" "$*" >> "$SERVICE_COMMANDS"\n' if name == "systemctl" else ""
         executable.write_text(f"#!/bin/sh\n{record}exit {exit_code}\n")

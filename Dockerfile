@@ -45,9 +45,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     MYTONCTRL_CONTAINER=1 \
+    HOME=/home/validator \
     PATH=/opt/mytonctrl/bin:/opt/mytonctrl/venv/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-venv supervisor sudo ca-certificates curl wget git \
+        python3 python3-venv supervisor ca-certificates curl wget git \
         libatomic1 libstdc++6 libgcc-s1 libssl3 libsodium23 liblz4-1 \
         libjemalloc2 libmicrohttpd12 \
         fio iproute2 plzip pv aria2 rocksdb-tools sysstat iotop \
@@ -55,7 +56,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/mytonctrl/venv \
     && touch /etc/mytonctrl-container \
-    && useradd --create-home --shell /bin/bash validator
+    && groupadd --gid 1000 validator \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash validator
 COPY --from=package /wheels /wheels
 COPY --from=benchmark /opt/mytonctrl/benchmark /opt/mytonctrl/benchmark
 COPY --from=benchmark /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
@@ -63,16 +65,32 @@ RUN /opt/mytonctrl/venv/bin/pip install --only-binary=:all: /wheels/*.whl \
     && rm -rf /wheels
 COPY docker/entrypoint.py docker/console.py docker/run-service.py docker/mytonctrl_docker_args.py docker/benchmark.py /usr/local/lib/mytonctrl/
 COPY docker/export-ton.sh /usr/local/lib/mytonctrl/export-ton.sh
+COPY docker/init-volume.py /usr/local/lib/mytonctrl/init-volume.py
 COPY docker/systemctl.py /usr/local/bin/systemctl
+COPY --chmod=755 docker/ton-command.sh /usr/local/lib/mytonctrl/ton-command.sh
 COPY docker/supervisord.conf /etc/supervisor/mytonctrl.conf
 COPY docker/bash-aliases.sh /etc/mytonctrl-aliases.sh
 RUN chmod 755 /usr/local/bin/systemctl \
-    && mkdir -p /opt/mytonctrl/bin \
+    && install -d -m 0700 -o validator -g validator /run/mytonctrl \
+    && install -d -m 0755 -o validator -g validator /var/ton-work \
+    && mkdir -p /opt/mytonctrl/bin /etc/systemd /usr/src \
+    && rm -rf /etc/systemd/system \
+    && ln -s /run/mytonctrl/bin /usr/bin/ton \
+    && ln -s /run/mytonctrl/src /usr/src/ton \
+    && ln -s /run/mytonctrl/work/controller/services /etc/systemd/system \
+    && ln -s /run/mytonctrl/work/controller/mytoncore /usr/local/bin/mytoncore \
+    && ln -s /run/mytonctrl/work/controller/mytonctrl /usr/local/bin/mytonctrl \
+    && ln -s /run/mytonctrl/work/ton_storage /var/ton_storage \
+    && ln -s /run/mytonctrl/work/ton-dht-server /var/ton-dht-server \
     && ln -s /usr/local/lib/mytonctrl/console.py /opt/mytonctrl/bin/mytonctrl \
+    && for command in fift lite-client validator-console; do \
+        ln -s /usr/local/lib/mytonctrl/ton-command.sh "/opt/mytonctrl/bin/${command}"; \
+    done \
     && chmod 755 /usr/local/lib/mytonctrl/console.py \
     && chmod 644 /etc/mytonctrl-aliases.sh \
     && printf '\n. /etc/mytonctrl-aliases.sh\n' >> /etc/bash.bashrc
 WORKDIR /var/ton-work
+USER 1000:1000
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/opt/mytonctrl/venv/bin/python", "/usr/local/lib/mytonctrl/entrypoint.py"]
 CMD ["run"]

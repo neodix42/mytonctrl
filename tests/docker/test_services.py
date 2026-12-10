@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path
-import pwd
 import resource
 import shutil
 import subprocess
@@ -93,23 +92,24 @@ LimitNOFILE = infinity
     def test_runner_uses_literal_arguments_and_pre_commands(self):
         marker = self.directory / "pre-ran"
         program = self.directory / "capture.py"
-        program.write_text("import json, os, sys\nprint(json.dumps([sys.argv[1:], os.getenv('EXAMPLE'), os.getcwd(), os.getenv('XDG_DATA_HOME')]))\n")
+        program.write_text("import json, os, sys\nprint(json.dumps([sys.argv[1:], os.getenv('EXAMPLE'), os.getcwd(), os.getenv('XDG_DATA_HOME'), os.getuid(), os.getgid()]))\n")
         spec = {
             "argv": [sys.executable, str(program), "$(touch unexpected)", "$HOME", "a;b"],
             "pre": [{"argv": [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"], "ignore_failure": False}],
             "directory": str(self.directory),
             "environment": {"EXAMPLE": "some value"},
-            "user": str(os.getuid()),
-            "group": str(os.getgid()),
+            "user": "root",
+            "group": "root",
         }
         spec_path = self.directory / "service.json"
         spec_path.write_text(json.dumps(spec))
         result = subprocess.run([sys.executable, str(RUNNER), str(spec_path)], text=True, capture_output=True, check=True,
-                                env={**os.environ, "XDG_DATA_HOME": "/wrong/user/data"})
+                                env={**os.environ, "TON_WORK_DIR": str(self.directory),
+                                     "XDG_DATA_HOME": "/wrong/user/data"})
         self.assertTrue(marker.is_file())
         self.assertFalse((self.directory / "unexpected").exists())
         self.assertEqual(json.loads(result.stdout), [["$(touch unexpected)", "$HOME", "a;b"], "some value", str(self.directory),
-                                                    pwd.getpwuid(os.getuid()).pw_dir + "/.local/share"])
+                                                    str(self.directory / "controller"), os.getuid(), os.getgid()])
 
     def test_runner_stops_after_failed_pre_command(self):
         spec_path = self.directory / "service.json"

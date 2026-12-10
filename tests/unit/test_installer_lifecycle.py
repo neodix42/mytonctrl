@@ -46,10 +46,12 @@ def lifecycle(monkeypatch, tmp_path):
             private = Path(args[args.index("--name") + 1])
             seed = hashlib.sha256(private.name.encode()).digest()
             private.write_bytes(bytes.fromhex("17236849") + seed)
-            public = settings._public_key_from_private(private)
+            public = settings._public_key_from_private(private, args[0])
             private.with_name(private.name + ".pub").write_bytes(public)
         return SimpleNamespace(returncode=0, stdout=b"")
 
+    monkeypatch.setattr(settings, "get_ed25519_pubkey_b64",
+                        lambda generate, seed: base64.b64encode(hashlib.sha256(seed).digest()).decode())
     monkeypatch.setattr(settings.subprocess, "run", run)
     monkeypatch.setattr(settings, "add2systemd", lambda **kwargs: None)
     monkeypatch.setattr(settings, "_start_validator", lambda local: None)
@@ -132,16 +134,14 @@ def test_validator_start_failure_never_marks_node_completed(lifecycle, monkeypat
     assert not (Path(ctx.paths.ton_work_dir) / "controller/node-initialized.json").exists()
 
 
-def test_node_resume_preserves_nonroot_console_key_ownership(lifecycle, monkeypatch):
+def test_node_resume_preserves_console_key_ownership(lifecycle):
     ctx, local, commands = lifecycle
-    ctx.user = "operator"
     ctx.dump = False
     client = Path(ctx.paths.keys_dir) / "client"
     client.write_bytes(b"existing controller private key")
     settings.FirstNodeSettings(local, ctx)
     settings.FirstNodeSettings(local, ctx)
-    assert sum(args == ["chown", "operator:operator", str(client)] for args, _ in commands) == 2
-    assert all(not (args[:2] == ["chown", "-R"] and ctx.paths.keys_dir in args) for args, _ in commands)
+    assert all(args[0] != "chown" for args, _ in commands)
     assert client.read_bytes() == b"existing controller private key"
 
 
@@ -349,7 +349,7 @@ def test_node_key_transfer_never_replaces_existing_different_key(lifecycle, name
     private = Path(ctx.paths.keys_dir) / name
     expected = bytes.fromhex("17236849") + b"x" * 32
     private.write_bytes(expected)
-    public = settings._public_key_from_private(private)
+    public = settings._public_key_from_private(private, ctx.paths.ton_bin_dir + "utils/generate-random-id")
     target = Path(ctx.paths.keyring_dir) / hashlib.sha256(public).hexdigest().upper()
     existing = bytes.fromhex("17236849") + b"y" * 32
     target.write_bytes(existing)

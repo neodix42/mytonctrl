@@ -67,14 +67,29 @@ class ExportTonTests(unittest.TestCase):
         self.assertFalse(list(self.artifacts.glob(".publish.*")))
 
     def test_repeated_publication_reuses_release(self):
+        private_sources = self.source / "smartcont/auto"
+        private_sources.mkdir(mode=0o700)
+        private_source = private_sources / "contract.cpp"
+        private_source.write_text("// Additional TON source\n")
+        private_source.chmod(0o600)
         self.export()
         release = self.current_release()
         binary = release / "bin" / "validator-engine"
         original_inode = binary.stat().st_ino
+        exported_source = release / "smartcont/auto/contract.cpp"
+        self.assertEqual(exported_source.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(exported_source.parent.stat().st_mode & 0o777, 0o755)
         self.environment["TON_IMAGE_REF"] = "different-tag-for-same-content"
         os.utime(self.source / "bin" / "validator-engine", (1, 1))
+        # Restore the modes left by an older run to check the reuse path.
+        release.chmod(0o700)
+        exported_source.parent.chmod(0o700)
+        exported_source.chmod(0o600)
         self.export()
         self.assertEqual(self.current_release(), release)
+        self.assertEqual(release.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(exported_source.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(exported_source.parent.stat().st_mode & 0o777, 0o755)
         self.assertEqual(binary.stat().st_ino, original_inode)
         self.assertEqual((release / "image-ref").read_text(), "different-tag-for-same-content\n")
         self.assert_no_staging_files()

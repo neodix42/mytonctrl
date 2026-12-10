@@ -904,6 +904,13 @@ class Wizard:
         (self.root / 'key-checksums.json').write_text(json.dumps(hashes, indent=2))
         self.check_space(offline, phase='archive')
         backup = create_backup(self.root)
+        # Keep mode 0600 while making the bind-mounted backup readable in the
+        # controller's user namespace. The migration directory stays private.
+        run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--workdir', '/',
+             '--user', '0:0', '--cap-drop', 'ALL', '--cap-add', 'CHOWN',
+             '--security-opt', 'no-new-privileges', '--entrypoint', '/bin/chown',
+             '--mount', f'type=bind,src={backup},dst=/migration/backup.tar.gz',
+             controller_image, '1000:1000', '/migration/backup.tar.gz'])
         run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--workdir', '/tmp',
              '--entrypoint', '/opt/mytonctrl/venv/bin/python', '--mount', f'type=bind,src={backup},dst=/migration/backup.tar.gz,readonly',
              controller_image, '-c', 'import sys; from pathlib import Path; sys.path.insert(0,"/usr/local/lib/mytonctrl"); from entrypoint import check_backup; check_backup(Path("/migration/backup.tar.gz"))'])

@@ -1421,6 +1421,8 @@ class GeneralModule(MtcModule):
             return
 
         global_config_path = self.ton.get_paths().global_config_path
+        if is_container():
+            global_config_path = global_config_path.resolve()
         with tempfile.NamedTemporaryFile("w", suffix=".json") as tmp_file:
             tmp_file.write(config_text)
             tmp_file.flush()
@@ -1568,8 +1570,8 @@ class GeneralModule(MtcModule):
                     f"{{red}}Error: validator service state is {state or 'unknown'}. "
                     "Stop it before running benchmark.{endc}\n"
                     "Run these commands in the host shell:\n"
-                    "docker compose exec mytonctrl sudo systemctl stop mytoncore\n"
-                    "docker compose exec mytonctrl sudo systemctl stop validator"
+                    "docker compose exec mytonctrl systemctl stop mytoncore\n"
+                    "docker compose exec mytonctrl systemctl stop validator"
                 )
                 return
 

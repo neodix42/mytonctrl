@@ -18,13 +18,6 @@ import sys
 import xmlrpc.client
 
 
-SERVICE_ENVIRONMENT = (
-    "MYTONCTRL_SERVICE_UNIT_DIR", "MYTONCTRL_SERVICE_ENABLED_DIR",
-    "MYTONCTRL_SUPERVISOR_CONFIG_DIR", "MYTONCTRL_SUPERVISOR_SOCKET",
-    "MYTONCTRL_SERVICE_RUNNER",
-)
-
-
 class UnixConnection(http.client.HTTPConnection):
     def __init__(self, socket_path):
         super().__init__("localhost", timeout=90)
@@ -171,10 +164,10 @@ def process_start_monotonic(pid):
 class ServiceManager:
     def __init__(self):
         self.units = Path(os.environ.get("MYTONCTRL_SERVICE_UNIT_DIR", "/etc/systemd/system"))
-        self.enabled = Path(os.environ.get("MYTONCTRL_SERVICE_ENABLED_DIR", "/var/ton-work/controller/enabled"))
-        self.configs = Path(os.environ.get("MYTONCTRL_SUPERVISOR_CONFIG_DIR", "/run/mytonctrl-supervisor"))
+        self.enabled = Path(os.environ.get("MYTONCTRL_SERVICE_ENABLED_DIR", "/run/mytonctrl/work/controller/enabled"))
+        self.configs = Path(os.environ.get("MYTONCTRL_SUPERVISOR_CONFIG_DIR", "/run/mytonctrl/supervisor"))
         self.runner = Path(os.environ.get("MYTONCTRL_SERVICE_RUNNER", "/usr/local/lib/mytonctrl/run-service.py"))
-        sock = os.environ.get("MYTONCTRL_SUPERVISOR_SOCKET", "/run/supervisor.sock")
+        sock = os.environ.get("MYTONCTRL_SUPERVISOR_SOCKET", "/run/mytonctrl/supervisor.sock")
         self.rpc = xmlrpc.client.ServerProxy("http://localhost/RPC2", transport=UnixTransport(sock)).supervisor
 
     @contextlib.contextmanager
@@ -345,21 +338,6 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except PermissionError as error:
-        if os.geteuid() != 0 and (os.environ.get("MYTONCTRL_CONTAINER") == "1"
-                                or Path("/etc/mytonctrl-container").exists()):
-            # Normal MyTonCtrl status and telemetry calls are unprivileged.
-            # Keep the socket private and use the container's configured sudo
-            # rule, including the service paths of a custom TON_WORK_DIR.
-            try:
-                os.execv("/usr/bin/sudo", [
-                    "sudo", "-n", "--preserve-env=" + ",".join(SERVICE_ENVIRONMENT),
-                    sys.executable, os.path.abspath(__file__), *sys.argv[1:],
-                ])
-            except OSError:
-                pass
-        print(f"systemctl: {error}", file=sys.stderr)
-        sys.exit(1)
     except (ValueError, OSError, IndexError, xmlrpc.client.Error) as error:
         print(f"systemctl: {error}", file=sys.stderr)
         sys.exit(1)

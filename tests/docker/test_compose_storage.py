@@ -43,6 +43,22 @@ class ComposeStorageTests(unittest.TestCase):
             env=environment, capture_output=True, text=True, timeout=20,
         )
 
+    def assert_work_init(self, config, work):
+        services = config["services"]
+        controller = services["mytonctrl"]
+        init = services["ton-work-init"]
+        self.assertEqual(init["image"], controller["image"])
+        self.assertEqual(init["volumes"], [work])
+        self.assertEqual(init["user"], "0:0")
+        self.assertEqual(init["network_mode"], "none")
+        self.assertTrue(init["read_only"])
+        self.assertEqual(init["cap_drop"], ["ALL"])
+        self.assertEqual(set(init["cap_add"]), {"CHOWN", "DAC_OVERRIDE"})
+        self.assertEqual(controller["user"], "1000:1000")
+        self.assertEqual(controller["cap_drop"], ["ALL"])
+        self.assertEqual(controller["depends_on"]["ton-work-init"]["condition"],
+                         "service_completed_successfully")
+
     def test_configured_directory_with_spaces_is_used_without_a_data_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             host_dir = Path(directory) / "external disk" / "ton-work"
@@ -57,6 +73,7 @@ class ComposeStorageTests(unittest.TestCase):
                     self.assertEqual(work["type"], "bind")
                     self.assertEqual(work["source"], str(host_dir))
                     self.assertNotIn("ton-work", config["volumes"])
+                    self.assert_work_init(config, work)
 
     def test_blank_or_unset_storage_path_uses_the_original_named_volume(self):
         for compose_file in COMPOSE_FILES:
@@ -70,6 +87,7 @@ class ComposeStorageTests(unittest.TestCase):
                     self.assertEqual(work["type"], "volume")
                     self.assertEqual(work["source"], "ton-work")
                     self.assertEqual(config["volumes"]["ton-work"]["name"], "mytonctrl-ton-work")
+                    self.assert_work_init(config, work)
 
     def test_custom_named_volume_is_preserved_when_host_path_is_blank(self):
         for compose_file in COMPOSE_FILES:

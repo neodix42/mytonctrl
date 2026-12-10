@@ -1,8 +1,18 @@
 name="backup.tar.gz"
 mtc_dir="$HOME/.local/share/mytoncore"
 ip=0
-user=${SUDO_USER:-$(logname)}
 ton_dir="/var/ton-work"
+
+is_controller_container() {
+    [ "${MYTONCTRL_CONTAINER:-}" = "1" ] || [ -f /etc/mytonctrl-container ]
+}
+
+if is_controller_container; then
+    user=$(id -un)
+else
+    user=${SUDO_USER:-$(logname)}
+fi
+
 # Get arguments
 while getopts n:m:i:u:t: flag
 do
@@ -17,10 +27,6 @@ do
         exit 1 ;;
 	esac
 done
-
-is_controller_container() {
-    [ "${MYTONCTRL_CONTAINER:-}" = "1" ] || [ -f /etc/mytonctrl-container ]
-}
 
 # Host installs keep their existing service behavior. Containers must stop on
 # failed extraction or copying before the entrypoint can mark them initialized.
@@ -59,7 +65,11 @@ echo -e "${COLOR}[1/4]${ENDC} Stopped validator and mytoncore"
 tmp_dir="/tmp/mytoncore/backup"
 restore_step rm -rf -- "$tmp_dir"
 restore_step mkdir -p -- "$tmp_dir"
-restore_step tar -xvzf "$name" -C "$tmp_dir"
+if is_controller_container; then
+    restore_step tar --no-same-owner -xvzf "$name" -C "$tmp_dir"
+else
+    restore_step tar -xvzf "$name" -C "$tmp_dir"
+fi
 
 if [ ! -d "${tmp_dir}/db" ]; then
     echo "Old version of backup detected"
@@ -71,16 +81,20 @@ fi
 
 restore_step rm -rf -- "${ton_dir}/db/keyring"
 
-restore_step chown -R "$user:$user" "${tmp_dir}/mytoncore"
-restore_step chown -R "$user:$user" "${tmp_dir}/keys"
-restore_step chown validator:validator "${tmp_dir}/keys"
-restore_step chown -R validator:validator "${tmp_dir}/db"
+if ! is_controller_container; then
+    restore_step chown -R "$user:$user" "${tmp_dir}/mytoncore"
+    restore_step chown -R "$user:$user" "${tmp_dir}/keys"
+    restore_step chown validator:validator "${tmp_dir}/keys"
+    restore_step chown -R validator:validator "${tmp_dir}/db"
+fi
 
 restore_step cp -rfp -- "${tmp_dir}/db" "${ton_dir}"
 restore_step cp -rfp -- "${tmp_dir}/keys" "${ton_dir}"
 restore_step cp -rfpT -- "${tmp_dir}/mytoncore" "$mtc_dir"
 
-restore_step chown -R validator:validator "${ton_dir}/db/keyring"
+if ! is_controller_container; then
+    restore_step chown -R validator:validator "${ton_dir}/db/keyring"
+fi
 
 echo -e "${COLOR}[2/4]${ENDC} Extracted files from archive"
 

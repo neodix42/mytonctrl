@@ -214,5 +214,6 @@ Edit .env to choose installation arguments and images, then run:
 Go inside mytonctrl with:
   docker compose exec mytonctrl mytonctrl
 
-The exporter is included in the MyTonCtrl image. No extra script download is needed.
+Compose prepares TON work ownership for UID/GID 1000 before starting MyTonCtrl.
+The exporter and volume initializer are included in the MyTonCtrl image.
 EOF

@@ -477,7 +477,14 @@ def color_print(text: str) -> None:
 	text = color_text(text)
 	print(text)
 
+def is_container() -> bool:
+	"""Identify the controller image even when a login shell drops its environment."""
+	return os.getenv("MYTONCTRL_CONTAINER") == "1" or os.path.isfile("/etc/mytonctrl-container")
+
 def run_as_root(args: list[str]) -> int:
+	# The controller and services share a single unprivileged user in the image.
+	if is_container():
+		return subprocess.call(args)
 	psys = platform.system()
 	if os.geteuid() != 0:
 		if psys == "Linux":

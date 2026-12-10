@@ -3,6 +3,7 @@ import random
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from mypylib.mypylib import Dict
 from mytoninstaller.utils import add2systemd
@@ -29,8 +30,7 @@ def enable_ton_storage(user: str, mconfig_path: str, global_config_path: str, sr
                 f"TON Storage requires a prebuilt tonutils-storage executable at {bin_path}. "
                 "Supply it in the mounted binaries; the controller container does not clone or compile it."
             )
-        os.makedirs(db_path, exist_ok=True)
-        subprocess.run(["chown", "-R", f"{user}:{user}", db_path], check=True)
+        Path(db_path).resolve().mkdir(parents=True, exist_ok=True)
     else:
         with get_package_resource_path('mytoninstaller.scripts', 'ton_storage_installer.sh') as installer_path:
             process = subprocess.run(["bash", str(installer_path), "-u", user, "-s", src_dir], capture_output=True)

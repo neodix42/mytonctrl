@@ -13,10 +13,10 @@ The controller image packages `export-ton.sh`. Compose first runs `ton-exporter`
 using that same image to copy the script into a shared `ton-scripts` volume.
 `ton-binaries` mounts the script volume read-only and runs the script in the
 unchanged official image with `init.sh` bypassed. It publishes immutable binaries
-to a shared artifact volume and atomically selects `current`. There are two
-images and three services; the exporter helper exits after copying the script.
-MyTonCtrl mounts that volume read-only, checks its contents and binary architecture,
-then copies one release to a private `/run/ton-active` snapshot before starting.
+to a shared artifact volume and atomically selects `current`. The exporter
+helper exits after copying the script. MyTonCtrl mounts the artifact volume
+read-only, checks its contents and binary architecture, then copies one release
+to a private snapshot under `/run/mytonctrl` before starting.
 The `status` command shows each image reference instead of a source commit and
 branch. TON's reference is copied into that snapshot, so publishing an updated
 TON image does not change the identity shown by a running controller. Re-exporting
@@ -70,80 +70,62 @@ select fixed ports, while empty values let the original installer choose them.
 Startup defaults retain the original CPU/memory requirement check;
 add `-i` to `MYTONCTRL_ARGS` to bypass it for testing.
 
-`ton-binaries` exits after publishing; MyTonCtrl supervises the node and controller
-services without systemd, privileged mode or a Docker socket. All node state,
-keys, wallets, controller databases, network configurations and service settings
-live in the selected Docker volume or host directory mounted at `/var/ton-work`.
-The entrypoint locks that storage to prevent two controllers from opening the same node state.
+`ton-work-init` is a one-shot root service that sets ownership of the work
+storage for UID and GID `1000`. After it exits, the entrypoint, Supervisor and
+both supervised services run under that account. Compose drops all capabilities
+for `mytonctrl` and sets `no-new-privileges`. All node state, keys, wallets,
+controller databases, network configurations and service settings live in the
+selected Docker volume or host directory mounted at `/var/ton-work`. The
+entrypoint locks that storage to prevent two controllers from opening the same
+node state.
 
 ## Start without Compose
 
-Prepare `.env` with the [quick setup installer](../README.docker.md#quick-setup), then
-use Docker directly. Replace the image tags below with your selected versions.
-Check the latest available TON release tag in the
-[official TON container package](https://github.com/ton-blockchain/ton/pkgs/container/ton)
-and choose the tag for your host architecture; the examples use x86-64 (`amd64`).
-Use the same `TON_WORK_VOLUME` and optional `TON_WORK_HOST_DIR` values in `.env`
-and your shell. The exporter comes from the controller image:
-
-```sh
-docker pull ghcr.io/ton-blockchain/mytonctrl:latest
-docker pull ghcr.io/ton-blockchain/ton:latest
-docker volume create mytonctrl-ton-scripts
-docker volume create mytonctrl-ton-artifacts
-TON_WORK_VOLUME=mytonctrl-ton-work
-TON_WORK_HOST_DIR=
-docker run --rm --entrypoint /bin/sh \
-  --mount type=volume,src=mytonctrl-ton-scripts,dst=/scripts \
-  ghcr.io/ton-blockchain/mytonctrl:latest \
-  -c 'cp /usr/local/lib/mytonctrl/export-ton.sh /scripts/export-ton.sh'
-docker run --rm --entrypoint /bin/sh \
-  -e TON_IMAGE_REF=ghcr.io/ton-blockchain/ton:latest \
-  --mount type=volume,src=mytonctrl-ton-artifacts,dst=/ton-artifacts \
-  --mount type=volume,src=mytonctrl-ton-scripts,dst=/scripts,readonly \
-  ghcr.io/ton-blockchain/ton:latest /scripts/export-ton.sh
-docker run -d --name mytonctrl --network host --stop-timeout 75 \
-  --env-file .env \
-  --mount type=volume,src=mytonctrl-ton-artifacts,dst=/ton-artifacts,readonly \
-  -v "${TON_WORK_HOST_DIR:-$TON_WORK_VOLUME}:/var/ton-work" \
-  ghcr.io/ton-blockchain/mytonctrl:latest
-docker exec -it mytonctrl mytonctrl
-```
+Follow the [standalone Docker setup](../README.docker.md#use-docker-without-compose)
+to pull both images, export TON artifacts, prepare work storage and start the
+controller.
 
 Check mounts and binary dependencies without initializing the node state:
 
 ```sh
 docker run --rm \
-  --mount type=volume,src=mytonctrl-ton-artifacts,dst=/ton-artifacts,readonly \
-  ghcr.io/ton-blockchain/mytonctrl:latest check
+  --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts,readonly" \
+  "$MYTONCTRL_IMAGE" check
 ```
 
 ## Use an existing TON container's volumes
 
 The controller also accepts the official image's native directories, without
-an export script or metadata. Use the same storage settings as in `.env`;
-blank `TON_WORK_HOST_DIR` uses `TON_WORK_VOLUME`. For example, start a binary-provider container:
+an export script or metadata. Set `TON_WORK_SOURCE` and `TON_WORK_PATH` and
+prepare the work storage with the ownership helper from the
+[standalone Docker setup](../README.docker.md#set-up-and-open-the-console).
+UID `1000` needs read access to files and traversal access to directories in
+all three TON mounts, as well as execute access to binaries. Some official
+images contain root-only smart contracts. Use the exporter for those images
+or grant the required access on the volumes before starting MyTonCtrl.
+
+Start a binary-provider container and mount its volumes into MyTonCtrl.
 
 ```sh
 docker run -d --name ton-provider --entrypoint /bin/sleep \
   -v ton-native-bin:/usr/local/bin \
   -v ton-native-fift:/usr/lib/fift \
   -v ton-native-smartcont:/usr/share/ton/smartcont \
-  ghcr.io/ton-blockchain/ton:latest infinity
+  "$TON_IMAGE" infinity
 docker run -d --name mytonctrl --network host --stop-timeout 75 --env-file .env \
+  --cap-drop ALL --security-opt no-new-privileges \
   -v ton-native-bin:/ton-source/bin:ro \
   -v ton-native-fift:/ton-source/fift:ro \
   -v ton-native-smartcont:/ton-source/smartcont:ro \
-  -v "${TON_WORK_HOST_DIR:-${TON_WORK_VOLUME:-mytonctrl-ton-work}}:/var/ton-work" \
-  ghcr.io/ton-blockchain/mytonctrl:latest
+  --mount "$TON_WORK_SOURCE,dst=$TON_WORK_PATH" \
+  "$MYTONCTRL_IMAGE"
 ```
 
 Docker populates new empty named volumes from the official image directories.
 Reuse the existing provider's actual volume names if it is already running.
 Bind mounts containing exported files also work. Override `TON_BINARIES_DIR`,
-`FIFT_LIB_DIR` and `TON_SMARTCONT_DIR` when mounting at other paths. Docker does
-not expose another container's unmounted filesystem automatically; its directories
-must be available as shared volumes or bind mounts.
+`FIFT_LIB_DIR` and `TON_SMARTCONT_DIR` when mounting at other paths. Docker
+requires shared volumes or bind mounts to expose another container's files.
 
 Reusing populated native volumes with a newer TON image does **not** refresh
 their contents. Use fresh volume names for each TON release, or use the exporter
@@ -167,24 +149,10 @@ new TON binaries, explicitly restart it:
 docker compose restart --no-deps mytonctrl
 ```
 
-To update MyTonCtrl, select a published controller image tag in `.env`, pull it,
-and recreate only the controller:
-
-```sh
-docker compose pull mytonctrl
-docker compose run --rm --no-deps ton-exporter
-docker compose up -d --no-deps --no-build --pull never mytonctrl
-```
-
-Local development builds use the checkout's `compose.yaml`; see
-[controller updates](../README.docker.md#upgrade-the-mytonctrl-image).
-
-The helper refreshes the packaged exporter script for future TON exports.
-Persisted node and controller data are reused. Console `update` and `upgrade`
-are disabled and display instructions to update the corresponding Docker image.
-No in-container TON or MyTonCtrl upgrade downloads, cloning or binary compilation
-take place. Old exported TON releases are retained; clean them up only when they
-are no longer needed.
+Follow the [MyTonCtrl image upgrade](../README.docker.md#upgrade-the-mytonctrl-image)
+for published and local controller images. The update reuses the work storage
+and refreshes the selected TON image's artifacts so the controller can read
+them as UID `1000`. Old exported TON releases are retained.
 
 Git is available for MyTonCtrl's existing optional contract downloads (legacy
 nominator pools and liquid staking). It is never used to install or upgrade
@@ -211,13 +179,8 @@ repository's `GITHUB_TOKEN`.
 Image tags become available after the publishing workflow completes successfully.
 
 Set `MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:<tag>` in
-`.env` to use a published image. Pull and recreate only the controller:
-
-```sh
-docker compose pull mytonctrl
-docker compose run --rm --no-deps ton-exporter
-docker compose up -d --no-deps --no-build --pull never mytonctrl
-```
+`.env` and follow the [controller upgrade](../README.docker.md#upgrade-the-mytonctrl-image)
+to use a published image.
 
 ## Environment options
 
@@ -280,11 +243,12 @@ behavior.
 Installation flags apply once. Subsequent starts keep the persisted service
 configuration and wallet settings. Use normal console commands to change mode,
 telemetry and node arguments after installation. Keep the `-u`, `-B`, `-S` and
-`-W` values fixed for a data volume; the entrypoint rejects changes. Defaults
-are `root`, `/usr/bin`, `/usr/src` and `/var/ton-work`, respectively. Compose
-aliases a custom `-W` path to its mounted `/var/ton-work` volume, preserving
-persistent storage. Standalone Docker can mount persistent data directly at the
-selected `-W` path instead.
+`-W` values fixed for a data volume. New installations default to `validator`,
+`/usr/bin`, `/usr/src` and `/var/ton-work`, respectively. Existing installations
+can retain their saved username, including `root`, and run as UID and GID
+`1000`. Custom `-B` and `-S` paths must allow that user to update the TON
+layout. Mount persistent storage directly at a custom `-W` path or place the
+alias under a writable parent such as `/home/validator`.
 Interrupted initialization resumes automatically using persisted settings and
 checkpoints. Cached dumps, node keys and existing configuration are preserved;
 background tasks start after the controller's client settings are ready. See

@@ -7,6 +7,10 @@ It requires the artifacts to be mounted before startup. Node state, keys,
 wallets, downloaded dumps and controller settings persist in a standard Docker
 volume or an optional host data directory, mounted at `/var/ton-work` inside the container.
 
+The entrypoint, Supervisor, MyTonCtrl services and TON validator run as
+`validator` (UID and GID `1000`). Service commands inside the container use
+`systemctl` directly.
+
 Use the Compose quick setup below, or follow
 [the examples without Docker Compose](#use-docker-without-compose).
 For an existing `ton-docker-ctrl` installation, follow
@@ -81,7 +85,8 @@ wget -qO- https://raw.githubusercontent.com/ton-blockchain/mytonctrl/dev/docker/
 Use `--image IMAGE` and `--ton-image IMAGE` to select published controller and
 TON images, and `--help` to view setup options. The download commands require
 these installer files on the selected branch; startup requires its image tag
-to have been published by GitHub Actions.
+to have been published by GitHub Actions. Use a controller image built from a
+revision with `ton-work-init` support when using these Compose definitions.
 
 The commands below use the downloaded `compose.yml`. Keep the same `.env`
 volume names, optional host data directory and Compose project name throughout
@@ -117,8 +122,10 @@ TON_WORK_HOST_DIR=/mnt/ton/ton-work
 ```
 
 Compose bind-mounts that directory at `/var/ton-work`; keep `-W` and
-`DUMP_CACHE_DIR` as container paths. With a nonempty host path, `TON_WORK_VOLUME`
-is unused and the small script and binary artifact volumes remain Docker-managed.
+`DUMP_CACHE_DIR` as container paths. The `ton-work-init` service prepares the
+directory for UID and GID `1000` on startup. With a nonempty host path,
+`TON_WORK_VOLUME` is unused and the small script and binary artifact volumes
+remain Docker-managed.
 Compose's short mount syntax creates a missing host directory automatically,
 so prepare it explicitly and verify the storage device before starting. See Docker's
 [bind mount options](https://docs.docker.com/reference/compose-file/services/#volumes).
@@ -336,11 +343,12 @@ container first, retain an independent backup, then run
 Use the same [installation options](README.md#installation-options) as the host installer,
 provided through `MYTONCTRL_ARGS` in the `.env` created by quick setup.
 The default installation arguments install a mainnet validator using a prepared
-dump. Replace the template's `latest` image tags with pinned versions, for example:
+dump. Pin both images in `.env` and substitute your controller tag for
+`ROOTLESS_TAG` below.
 
 ```dotenv
 TON_IMAGE=ghcr.io/ton-blockchain/ton:v2026.08-amd64
-MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:v1.0.2
+MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:ROOTLESS_TAG
 TON_WORK_HOST_DIR=
 MYTONCTRL_ARGS=-m validator -n mainnet -d
 PUBLIC_IP=
@@ -374,9 +382,9 @@ shell commands and `$(...)` substitutions are not executed there.
 
 Installation arguments apply when initializing an empty work volume. Existing
 installations keep their configuration; use console commands for later changes.
-Keep `-u`, `-B`, `-S` and `-W` fixed when reusing a work volume. The controller user
-defaults to `root`; `-u USER` selects the controller service account. The TON node
-runs as `validator`.
+Keep `-u`, `-B`, `-S` and `-W` fixed when reusing a work volume. New installations
+use `validator` for `-u`; existing installations can retain their saved user
+setting. All services run as UID and GID `1000` in either case.
 
 For example, to install a testnet liteserver with telemetry disabled:
 
@@ -392,20 +400,25 @@ Docker supports these adaptations of the host arguments:
 | `-e`, `--env-file` | Reads a mounted file of `KEY=value` data. Compose already loads `.env`; standalone Docker uses `--env-file .env`. |
 | `-a`/`-r`/`-b`, `--author`/`--repo`/`--branch` | Select the checkout when building the controller image, then select `MYTONCTRL_IMAGE`. These source-selection arguments are unavailable at runtime. |
 | `-g`/`-v`, `--node-repo`/`--node-version` | Select `TON_IMAGE` to choose prebuilt TON binaries. These source-selection arguments are unavailable at runtime. |
+| `-B`, `-S` | Default to `/usr/bin` and `/usr/src`. Custom paths must allow UID `1000` to create or update the `ton` layout. |
+| `-W`, `--ton-work-dir` | Defaults to `/var/ton-work`. For a custom path, mount the work volume there or use an alias under a writable parent such as `/home/validator`. |
 | `--print-env`, `--help` | Print parsed installation settings or help and exit. |
 | `-s`, `--no-startup-checks` | Docker extension: add to `MYTONCTRL_ARGS` to skip console startup checks. Installation flags are kept separate from console arguments. |
 
 Mount files referenced by `-c`, `-p` or `-e` into the controller using Compose
-volumes or Docker's `--mount` option. `--archive` also requires a mounted
-prebuilt `tonutils-storage` executable, which `install.sh --archive` prepares
-automatically; follow [archive node setup](#set-up-an-archive-node).
+volumes or Docker's `--mount` option. Grant UID `1000` read access to these
+files and write access to any external dump cache directory. `--archive` also
+requires a mounted prebuilt `tonutils-storage` executable, which
+`install.sh --archive` prepares automatically. See the
+[archive node setup](#set-up-an-archive-node).
 
 ## Set up an archive node
 
 With Docker, Compose and `jq` installed on a Linux `amd64` or `arm64` host, run the
 [installer](docker/install.sh) with `--archive` in a new deployment directory. Choose
-pinned image references using the [lookup commands](#quick-setup); the following
-TON image example is for `amd64`:
+pinned image references using the [lookup commands](#quick-setup). The TON
+image below is for `amd64`. Substitute your selected controller tag for
+`ROOTLESS_TAG`.
 
 ```sh
 mkdir mytonctrl-archive
@@ -413,7 +426,7 @@ cd mytonctrl-archive
 wget -O install.sh https://raw.githubusercontent.com/ton-blockchain/mytonctrl/master/docker/install.sh
 bash install.sh --archive \
   --ton-image ghcr.io/ton-blockchain/ton:v2026.08-amd64 \
-  --image ghcr.io/ton-blockchain/mytonctrl:v1.0.2
+  --image ghcr.io/ton-blockchain/mytonctrl:ROOTLESS_TAG
 ```
 
 The installer prepares `.env` and `compose.yml`, installs
@@ -476,10 +489,12 @@ docker compose logs -f mytonctrl
 The one-shot `ton-exporter` service uses the same controller image to copy its
 packaged exporter script into a shared script volume. `ton-binaries` then runs
 that script in the official TON image and exits after exporting artifacts.
-These three services use two images. The `mytonctrl` service keeps the node and
-controller running. Allow the configured validator and QUIC UDP ports and
-liteserver TCP port through the host firewall; keep the validator console port
-private.
+The `ton-work-init` service also exits before startup. It mounts only the work
+storage and runs as root with restricted capabilities to set ownership to UID
+and GID `1000`. The `mytonctrl` service keeps the node and controller running
+with all capabilities dropped and `no-new-privileges` set. Allow the configured
+validator and QUIC UDP ports and the liteserver TCP port through the host
+firewall. Keep the validator console port private.
 
 Open the console or run a command using the same [console arguments](README.md#console-arguments)
 as the host utility:
@@ -561,8 +576,8 @@ services before running it. Run these commands in your host shell, outside the
 `MyTonCtrl>` prompt (type `exit` to leave the console):
 
 ```sh
-docker compose exec mytonctrl sudo systemctl stop mytoncore
-docker compose exec mytonctrl sudo systemctl stop validator
+docker compose exec mytonctrl systemctl stop mytoncore
+docker compose exec mytonctrl systemctl stop validator
 docker compose exec mytonctrl mytonctrl --cmd "benchmark --nodes 2 --duration 60"
 ```
 
@@ -578,8 +593,8 @@ Restart the live services after the benchmark, including if it failed or was
 interrupted:
 
 ```sh
-docker compose exec mytonctrl sudo systemctl start validator
-docker compose exec mytonctrl sudo systemctl start mytoncore
+docker compose exec mytonctrl systemctl start validator
+docker compose exec mytonctrl systemctl start mytoncore
 ```
 
 ## Build from a local checkout (optional)
@@ -593,7 +608,7 @@ cp .env.example .env
 ```
 
 Leave `TON_WORK_HOST_DIR` blank for the named volume, or select a host directory
-as described in [storage setup](#store-ton-data-on-a-separate-disk). Keep
+as described in [storage setup](#store-ton-data-on-a-separate-disk). Set
 `MYTONCTRL_IMAGE=mytonctrl:local` or choose another local image tag, then run
 these commands from that checkout's root:
 
@@ -677,11 +692,18 @@ skopeo list-tags docker://ghcr.io/ton-blockchain/mytonctrl |
 ```
 
 Copy the full output into `MYTONCTRL_IMAGE` in `.env`, or pin another version
-or digest. Avoid `latest`. Pull the image and recreate the controller:
+or digest. Avoid `latest`. When upgrading from an older Compose file, replace
+`compose.yml` with the version supplied with the new image, preserving your
+`.env` and any local overrides. For a migration wizard deployment, keep using
+the printed Compose prefix so it includes the migration override. Pull the
+image and recreate the controller:
 
 ```sh
 docker compose pull mytonctrl
+docker compose stop mytonctrl
 docker compose run --rm --no-deps ton-exporter
+docker compose run --rm --no-deps ton-binaries
+docker compose run --rm --no-deps ton-work-init
 docker compose up -d --no-deps --no-build --pull never mytonctrl
 ```
 
@@ -691,14 +713,19 @@ checkout's root, build and recreate using its `compose.yaml`:
 
 ```sh
 docker compose -f compose.yaml build mytonctrl
+docker compose -f compose.yaml stop mytonctrl
 docker compose -f compose.yaml run --rm --no-deps ton-exporter
+docker compose -f compose.yaml run --rm --no-deps ton-binaries
+docker compose -f compose.yaml run --rm --no-deps ton-work-init
 docker compose -f compose.yaml up -d --no-deps --no-build --pull never mytonctrl
 ```
 
-Both methods refresh the packaged exporter script, preserve the work volume and
-reuse node keys, wallets, settings and an unfinished dump download. An upgrade
-during initialization resumes the original installation using its saved settings;
-it does not select a newer dump or discard the existing archive.
+Both methods refresh the packaged exporter script and re-export the selected TON
+image. This makes older artifact volumes readable by UID `1000`. The work volume
+retains node keys, wallets, settings and any unfinished dump download. The first
+rootless startup can take longer on existing storage while the helper updates
+ownership. An interrupted installation resumes using its saved settings and
+existing archive.
 Recreation also adopts the currently exported TON release. Use these image
 updates for container deployments; the console's `update` and `upgrade` commands
 are disabled and display instructions to update the corresponding Docker image.
@@ -724,34 +751,37 @@ mkdir mytonctrl-docker &&
 
 Edit `.env` with the same [installation arguments](#installation-arguments-in-env)
 and `PUBLIC_IP` settings described above. For a published controller, set
-`MYTONCTRL_IMAGE` to a pinned version from the lookup commands above in that
-file. Then set the following shell variables to match your chosen image
-references and volume names in `.env`:
+`MYTONCTRL_IMAGE` to a pinned version containing the ownership helper. Set the
+following shell variables to match your chosen image references and volume
+names in `.env`. Replace the example controller tag with your selected tag.
 
 ```sh
 TON_IMAGE=ghcr.io/ton-blockchain/ton:v2026.08-amd64
-MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:v1.0.2
+MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:ROOTLESS_TAG
 TON_SCRIPTS_VOLUME=mytonctrl-ton-scripts
 TON_ARTIFACTS_VOLUME=mytonctrl-ton-artifacts
 TON_WORK_VOLUME=mytonctrl-ton-work
 TON_WORK_HOST_DIR=
+TON_WORK_PATH=/var/ton-work
 
 docker pull "$MYTONCTRL_IMAGE"
 docker pull "$TON_IMAGE"
 docker volume create "$TON_SCRIPTS_VOLUME"
 docker volume create "$TON_ARTIFACTS_VOLUME"
 if [ -n "$TON_WORK_HOST_DIR" ]; then
-  TON_WORK_MOUNT="type=bind,src=$TON_WORK_HOST_DIR,dst=/var/ton-work"
+  TON_WORK_SOURCE="type=bind,src=$TON_WORK_HOST_DIR"
 else
   docker volume create "$TON_WORK_VOLUME"
-  TON_WORK_MOUNT="type=volume,src=$TON_WORK_VOLUME,dst=/var/ton-work"
+  TON_WORK_SOURCE="type=volume,src=$TON_WORK_VOLUME"
 fi
 ```
 
 The default uses a named volume. For a host directory, set `TON_WORK_HOST_DIR`
 in both your shell and `.env`, prepare it on your mounted disk as described in
 [storage setup](#store-ton-data-on-a-separate-disk), then run the mount-selection
-block above. Keep `TON_WORK_MOUNT` available for startup and image upgrades.
+block above. Set `TON_WORK_PATH` to the container path selected by `-W` if you
+override `/var/ton-work`. Keep `TON_WORK_SOURCE` and `TON_WORK_PATH` available for
+startup and image upgrades.
 
 Docker's [`--env-file`](https://docs.docker.com/reference/cli/docker/container/run/#env)
 passes settings to the container; it does not choose the image, volume names or
@@ -761,7 +791,8 @@ and use literal values rather than `${VARIABLE}` substitutions in `.env`.
 Copy the exporter bundled in the controller image into the script volume:
 
 ```sh
-docker run --rm --pull never --network none --entrypoint /bin/sh \
+docker run --rm --pull never --network none --read-only --workdir / \
+  --user 0:0 --cap-drop ALL --security-opt no-new-privileges --entrypoint /bin/sh \
   --mount "type=volume,src=$TON_SCRIPTS_VOLUME,dst=/scripts" \
   "$MYTONCTRL_IMAGE" -eu -c '
     staged_script=$(mktemp /scripts/.export-ton.sh.XXXXXX)
@@ -783,16 +814,27 @@ docker run --rm --pull never --network none --entrypoint /bin/sh \
   "$TON_IMAGE" /scripts/export-ton.sh
 ```
 
+Prepare the work storage for UID and GID `1000` with the image's one-shot
+ownership helper. Run this while any existing controller using the storage is
+stopped. The helper takes the work mount at `/var/ton-work`.
+
+```sh
+docker run --rm --pull never --network none --read-only --workdir / \
+  --user 0:0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE \
+  --security-opt no-new-privileges --entrypoint /opt/mytonctrl/venv/bin/python \
+  --mount "$TON_WORK_SOURCE,dst=/var/ton-work" \
+  "$MYTONCTRL_IMAGE" /usr/local/lib/mytonctrl/init-volume.py
+```
+
 Start the controller with the artifact volume read-only and your selected data
-storage mounted read-write. These examples use the default container work
-path `/var/ton-work`; if you select a different path with `-W`, change the work
-mount destination to that container path.
+storage mounted read-write:
 
 ```sh
 docker run -d --name mytonctrl --pull never --network host \
+  --cap-drop ALL --security-opt no-new-privileges \
   --restart unless-stopped --stop-timeout 75 --env-file .env \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts,readonly" \
-  --mount "$TON_WORK_MOUNT" \
+  --mount "$TON_WORK_SOURCE,dst=$TON_WORK_PATH" \
   "$MYTONCTRL_IMAGE"
 docker logs -f mytonctrl
 ```
@@ -846,12 +888,15 @@ This keeps the work volume, keys, wallets and downloaded dump data.
 ### Upgrade MyTonCtrl
 
 Set `MYTONCTRL_IMAGE` to the desired tag or digest in `.env` and in your shell.
-Pull it and refresh the packaged exporter for future TON exports:
+Pull it, refresh the packaged exporter and re-export the same TON image to
+make any older artifacts readable by UID `1000`. Prepare the work storage
+before starting the replacement container.
 
 ```sh
-MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:v1.0.2
+MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:ROOTLESS_TAG
 docker pull "$MYTONCTRL_IMAGE"
-docker run --rm --pull never --network none --entrypoint /bin/sh \
+docker run --rm --pull never --network none --read-only --workdir / \
+  --user 0:0 --cap-drop ALL --security-opt no-new-privileges --entrypoint /bin/sh \
   --mount "type=volume,src=$TON_SCRIPTS_VOLUME,dst=/scripts" \
   "$MYTONCTRL_IMAGE" -eu -c '
     staged_script=$(mktemp /scripts/.export-ton.sh.XXXXXX)
@@ -860,19 +905,30 @@ docker run --rm --pull never --network none --entrypoint /bin/sh \
     chmod 444 "$staged_script"
     mv -f "$staged_script" /scripts/export-ton.sh
   '
+docker run --rm --pull never --network none --entrypoint /bin/sh \
+  --env "TON_IMAGE_REF=$TON_IMAGE" \
+  --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts" \
+  --mount "type=volume,src=$TON_SCRIPTS_VOLUME,dst=/scripts,readonly" \
+  "$TON_IMAGE" /scripts/export-ton.sh
 docker stop mytonctrl
 docker rm mytonctrl
+docker run --rm --pull never --network none --read-only --workdir / \
+  --user 0:0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE \
+  --security-opt no-new-privileges --entrypoint /opt/mytonctrl/venv/bin/python \
+  --mount "$TON_WORK_SOURCE,dst=/var/ton-work" \
+  "$MYTONCTRL_IMAGE" /usr/local/lib/mytonctrl/init-volume.py
 docker run -d --name mytonctrl --pull never --network host \
+  --cap-drop ALL --security-opt no-new-privileges \
   --restart unless-stopped --stop-timeout 75 --env-file .env \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts,readonly" \
-  --mount "$TON_WORK_MOUNT" \
+  --mount "$TON_WORK_SOURCE,dst=$TON_WORK_PATH" \
   "$MYTONCTRL_IMAGE"
 ```
 
 Keep the same volume names, optional host data directory and installation paths.
 The recreated container reuses the node database, keys, wallets and settings; interrupted initialization
 resumes with its existing dump cache. It also adopts the currently exported
-TON release. There is no need to export TON again for a controller-only update.
+TON release.
 
 ### Remove the standalone setup
 

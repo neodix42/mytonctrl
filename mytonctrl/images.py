@@ -24,7 +24,7 @@ def get_controller_image_ref() -> str:
     return _reference(os.getenv("MYTONCTRL_IMAGE", "")) or "unknown (controller image)"
 
 
-def get_ton_image_ref(active: Path = Path("/run/ton-active")) -> str:
+def get_ton_image_ref(active: Path = Path("/run/mytonctrl/ton-active")) -> str:
     """Read the identity pinned beside the binaries this container executes."""
     try:
         reference = _reference((active / "image-ref").read_text())

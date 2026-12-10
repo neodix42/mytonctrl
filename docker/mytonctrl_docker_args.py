@@ -15,7 +15,7 @@ def argument_parser():
         ("m", "mode", "Installation mode (default: validator)"),
         ("n", "network", "mainnet, testnet or custom (default: mainnet)"),
         ("c", "config", "Network configuration URL or mounted absolute file path"),
-        ("u", "user", "Controller service user (default: root)"),
+        ("u", "user", "Saved controller identity (services always run as validator)"),
         ("p", "backup", "Mounted MyTonCtrl backup file"),
         ("B", "bin-dir", "Writable binary compatibility directory (default: /usr/bin)"),
         ("S", "src-dir", "Fift resource compatibility directory (default: /usr/src)"),
@@ -98,7 +98,7 @@ def installation_environment(env, argv=()):
             result["GLOBAL_CONFIG_FILE"] = options.config
         else:
             raise ValueError("-c/--config requires a URL or mounted absolute file path")
-    for name, value in (("MODE", "validator"), ("NETWORK", "mainnet"), ("MTC_USER", "root"),
+    for name, value in (("MODE", "validator"), ("NETWORK", "mainnet"), ("MTC_USER", "validator"),
                         ("BIN_DIR", "/usr/bin"), ("SRC_DIR", "/usr/src"), ("TON_WORK_DIR", "/var/ton-work")):
         result.setdefault(name, value)
     result["MYTONCTRL_ARGS"] = original

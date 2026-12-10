@@ -58,6 +58,9 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual((active / "bin/validator-engine").stat().st_mode & 0o222, 0)
         self.assertEqual((active / "image-ref").read_text(), "ghcr.io/ton-blockchain/ton:running\n")
         self.assertEqual((active / "image-ref").stat().st_mode & 0o222, 0)
+        entrypoint.snapshot_artifacts(sources, active)
+        self.assertEqual((active / "bin/validator-engine").read_text(), "new executable")
+        self.assertEqual(active.stat().st_mode & 0o222, 0)
 
     def test_existing_native_mounts_need_no_export_metadata(self):
         sources = self.artifacts(self.root / "native")
@@ -184,7 +187,8 @@ class EntrypointTests(unittest.TestCase):
              patch.object(entrypoint, "artifact_sources", return_value=()), \
              patch.object(entrypoint, "snapshot_artifacts", return_value=self.root / "active"), \
              patch.object(entrypoint, "check_binaries"), \
-             patch.object(entrypoint.os, "getuid", return_value=0), \
+             patch.object(entrypoint.os, "getuid", return_value=1000), \
+             patch.object(entrypoint.os, "getgid", return_value=1000), \
              patch.object(entrypoint.os, "environ", {}), \
              patch.object(entrypoint, "mounted", return_value=False), \
              patch.object(entrypoint, "check_requirements"), \
@@ -221,10 +225,11 @@ class EntrypointTests(unittest.TestCase):
                     (state / "initialized.json").write_text(json.dumps(identity))
                 runtime = work / "run"
                 runtime.mkdir()
-                env = {**identity, "PUBLIC_IP": "192.0.2.10", "DUMP": "true"}
+                env = {**identity, "MTC_USER": "validator", "PUBLIC_IP": "192.0.2.10", "DUMP": "true"}
                 if scenario == "saved":
                     pending.write_text(json.dumps({
-                        "version": 1, "identity": identity, "installer_environment": dict(env),
+                        "version": 1, "identity": identity,
+                        "installer_environment": {**env, "MTC_USER": "root"},
                     }))
                     env.update({"DUMP_CACHE_DIR": "/changed-cache", "ARCHIVE_BLOCKS": "100"})
                 env["UNRELATED_RUNTIME_SETTING"] = "keep"
@@ -238,10 +243,6 @@ class EntrypointTests(unittest.TestCase):
                 foreground.poll.return_value = 0
                 foreground.wait.return_value = 0
 
-                def path(value):
-                    target = Path(value)
-                    return runtime / target.relative_to("/run") if str(target).startswith("/run/") else target
-
                 def spawn(argv, **kwargs):
                     if "mytoninstaller" in argv and scenario == "saved":
                         self.assertNotIn("DUMP_CACHE_DIR", entrypoint.os.environ)
@@ -252,13 +253,14 @@ class EntrypointTests(unittest.TestCase):
                         return supervisor
                     return installer if "mytoninstaller" in argv else foreground
 
-                with patch.object(entrypoint, "Path", path), \
+                with patch.object(entrypoint, "RUNTIME_DIR", str(runtime)), \
                      patch.object(entrypoint.sys, "argv", ["entrypoint.py", "console", "--cmd", "status"]), \
                      patch.object(entrypoint, "installation_environment", return_value=env), \
                      patch.object(entrypoint, "artifact_sources", return_value=()), \
                      patch.object(entrypoint, "snapshot_artifacts", return_value=self.root / "active"), \
                      patch.object(entrypoint, "check_binaries"), \
-                     patch.object(entrypoint.os, "getuid", return_value=0), \
+                     patch.object(entrypoint.os, "getuid", return_value=1000), \
+                     patch.object(entrypoint.os, "getgid", return_value=1000), \
                      patch.object(entrypoint.os, "environ", dict(env)), \
                      patch.object(entrypoint.os, "killpg"), \
                      patch.object(entrypoint.signal, "signal"), \
@@ -273,7 +275,8 @@ class EntrypointTests(unittest.TestCase):
                     entrypoint.main()
                 installs = [call for call in process.call_args_list if "mytoninstaller" in call.args[0]]
                 self.assertEqual(len(installs), 0 if complete else 1)
-                self.assertEqual(json.loads((state / "initialized.json").read_text()), identity)
+                self.assertEqual(json.loads((state / "initialized.json").read_text()),
+                                 identity if complete else {**identity, "MTC_USER": "validator"})
                 self.assertFalse(pending.exists())
                 self.assertEqual(archive.read_bytes(), b"keep downloaded archive")
 

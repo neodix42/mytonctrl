@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Run an installer service without a shell, then replace this process with it."""
 
-import grp
 import json
 import os
 import pwd
@@ -13,18 +12,19 @@ import sys
 def main():
     with open(sys.argv[1]) as source:
         spec = json.load(source)
-    user = spec.get("user")
-    group = spec.get("group")
-    account = (pwd.getpwuid(int(user)) if user.isdecimal() else pwd.getpwnam(user)) if user else None
-    target_gid = (int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid) if group else (account.pw_gid if account else os.getgid())
-    if account:
-        os.environ.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
-        os.environ["XDG_DATA_HOME"] = os.path.join(account.pw_dir, ".local", "share")
+    # Persisted units can name users from older images. All services inherit
+    # the supervisor's identity and share the persistent controller state.
+    if os.geteuid() == 0:
+        raise PermissionError("The service runner requires an unprivileged supervisor")
+    account = pwd.getpwuid(os.geteuid())
     os.environ.update(spec.get("environment", {}))
+    os.environ.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
+    work = os.environ.get("TON_WORK_DIR", "/var/ton-work")
+    os.environ["XDG_DATA_HOME"] = os.path.join(work, "controller")
     if spec.get("nofile"):
         # systemd's infinity means the available kernel/container ceiling.
         # Supervisor can lower its soft limit; restore the unit's requested
-        # limit before dropping privileges and launching a large node database.
+        # limit before launching a large node database.
         current_hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
         values = str(spec["nofile"]).split(":")
         if len(values) > 2:
@@ -35,14 +35,6 @@ def main():
             hard = min(hard, current_hard)
             soft = min(soft, hard)
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-    if os.geteuid() == 0:
-        if account:
-            os.initgroups(account.pw_name, target_gid)
-        os.setgid(target_gid)
-        if account:
-            os.setuid(account.pw_uid)
-    elif (account and account.pw_uid != os.geteuid()) or target_gid != os.getegid():
-        raise PermissionError("Cannot change service User/Group without root")
     if spec.get("directory"):
         os.chdir(spec["directory"])
     for command in spec.get("pre", []):

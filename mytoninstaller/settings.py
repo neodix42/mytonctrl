@@ -6,8 +6,6 @@ import base64
 import hashlib
 import logging
 import re
-import pwd
-import shlex
 import shutil
 import sys
 import tempfile
@@ -32,7 +30,7 @@ from mytoninstaller.archive_blocks import run_process_hardforks, parse_block_val
 	download_blocks_bag, download_master_blocks_bag
 from mytoninstaller.context import InstallerContext, InstallerPaths
 from mytoninstaller.utils import StartValidator, StartMytoncore, stop_service, \
-	is_testnet, disable_service, add2systemd, get_ed25519_pubkey
+	is_testnet, disable_service, add2systemd, get_ed25519_pubkey_b64
 from mytoninstaller.config import SetConfig, GetConfig, get_own_ip
 from mytoninstaller.dump import download_dump
 
@@ -42,14 +40,9 @@ def _get_dir_from_path(path: str) -> str:
 
 
 def _run_as_installer_user(user: str, args: list[str]):
-	if not is_container():
-		return subprocess.run(["su", "-l", user, "-c", ' '.join(args)])
-	if user == "root":
+	if is_container():
 		return subprocess.run(args, check=True)
-	env = os.environ.copy()
-	home = pwd.getpwnam(user).pw_dir
-	env.update(HOME=home, USER=user, LOGNAME=user, XDG_DATA_HOME=os.path.join(home, ".local", "share"))
-	return subprocess.run(["su", "-p", "-s", "/bin/sh", user, "-c", shlex.join(args)], env=env, check=True)
+	return subprocess.run(["su", "-l", user, "-c", ' '.join(args)])
 
 
 def _container_validator_threads() -> int:
@@ -182,19 +175,6 @@ def _start_mytoncore(local: MyPyClass):
 		StartMytoncore(local)
 
 
-def _repair_node_ownership(ctx: InstallerContext):
-	owner = f"{ctx.validator_user}:{ctx.validator_user}"
-	subprocess.run(["chown", owner, ctx.paths.ton_work_dir], check=True)
-	log_path = Path(ctx.paths.ton_log_path)
-	logs = [str(path) for path in log_path.parent.glob(log_path.name + "*") if path.is_file()]
-	subprocess.run(["chown", "-R", owner, ctx.paths.ton_db_dir], check=True)
-	subprocess.run(["chown", owner, ctx.paths.keys_dir, *logs], check=True)
-	client_keys = [str(Path(ctx.paths.keys_dir) / name) for name in ("client", "client.pub", "server.pub", "liteserver.pub")
-				   if (Path(ctx.paths.keys_dir) / name).is_file()]
-	if client_keys:
-		subprocess.run(["chown", f"{ctx.user}:{ctx.user}", *client_keys], check=True)
-
-
 def FirstNodeSettings(local: MyPyClass, ctx: InstallerContext):
 	if ctx.only_mtc:
 		return
@@ -221,7 +201,6 @@ def FirstNodeSettings(local: MyPyClass, ctx: InstallerContext):
 	if container and marker.exists():
 		if not existing_config or GetConfig(str(marker)).get("version") != 1:
 			raise RuntimeError(f"Invalid node initialization checkpoint: {marker}")
-		_repair_node_ownership(ctx)
 		_start_validator(local)
 		return
 
@@ -239,12 +218,13 @@ def FirstNodeSettings(local: MyPyClass, ctx: InstallerContext):
 		local.add_log(f"Validators config '{vconfig_path}' already exist. Break FirstNodeSettings fuction", "warning")
 		return
 
-	with open("/etc/passwd", 'rt') as file:
-		text = file.read()
-	if vuser not in text:
-		local.add_log("Creating new user: " + vuser, "debug")
-		args = ["/usr/sbin/useradd", "-d", "/dev/null", "-s", "/dev/null", vuser]
-		subprocess.run(args, check=container)
+	if not container:
+		with open("/etc/passwd", 'rt') as file:
+			text = file.read()
+		if vuser not in text:
+			local.add_log("Creating new user: " + vuser, "debug")
+			args = ["/usr/sbin/useradd", "-d", "/dev/null", "-s", "/dev/null", vuser]
+			subprocess.run(args)
 	os.makedirs(ton_db_dir, exist_ok=True)
 	os.makedirs(keys_dir, exist_ok=True)
 
@@ -295,10 +275,8 @@ def FirstNodeSettings(local: MyPyClass, ctx: InstallerContext):
 	if ctx.archive_blocks:
 		download_archive_from_ts(local, ctx)
 
-	local.add_log("Chown ton-work dir", "debug")
-	if container:
-		_repair_node_ownership(ctx)
-	else:
+	if not container:
+		local.add_log("Chown ton-work dir", "debug")
 		subprocess.run(["chown", "-R", vuser + ':' + vuser, ton_work_dir])
 	_start_validator(local)
 	if container:
@@ -312,7 +290,8 @@ def download_archive_from_ts(local: MyPyClass, ctx: InstallerContext):
 		raise ValueError("archive_blocks is not specified")
 	downloads_path = f'{ctx.paths.ton_work_dir}ts-downloads/'
 	os.makedirs(downloads_path, exist_ok=True)
-	subprocess.run(["chmod", "o+wx", downloads_path])
+	if not is_container():
+		subprocess.run(["chmod", "o+wx", downloads_path])
 
 	block_from, block_to = archive_blocks, None
 	if len(archive_blocks.split()) > 1:
@@ -441,19 +420,20 @@ def download_archive_from_ts(local: MyPyClass, ctx: InstallerContext):
 	if c['validator']['hardforks'] and c['validator']['hardforks'][-1]['seqno'] > block_from:
 		run_process_hardforks(local, block_from, ctx.paths.mtc_src_dir, ctx.paths.global_config_path)
 
-	local.add_log("Changing permissions on imported files", "info")
-	subprocess.run(["chmod", "o+w", import_dir])
+	if not is_container():
+		local.add_log("Changing permissions on imported files", "info")
+		subprocess.run(["chmod", "o+w", import_dir])
 	mconfig_path = ctx.mconfig_path
 	mconfig = GetConfig(path=mconfig_path)
 	mconfig.importGc = True
 	SetConfig(path=mconfig_path, data=mconfig)
 
 
-def _public_key_from_private(path: Path) -> bytes:
+def _public_key_from_private(path: Path, generate: str) -> bytes:
 	data = path.read_bytes()
 	if len(data) != 36 or data[:4] != bytes.fromhex("17236849"):
 		raise RuntimeError(f"Invalid existing Ed25519 private key: {path}; the key was not replaced")
-	return bytes.fromhex("c6b41348") + get_ed25519_pubkey(data[4:])
+	return bytes.fromhex("c6b41348") + base64.b64decode(get_ed25519_pubkey_b64(generate, data[4:]), validate=True)
 
 
 def _write_missing_public_key(path: Path, data: bytes):
@@ -497,13 +477,14 @@ def _copy_node_key(private: Path, target: Path):
 
 
 def _ensure_node_key(ctx: InstallerContext, name: str, records: list, port: int) -> tuple[str, Path]:
+	generate = ctx.paths.ton_bin_dir + "utils/generate-random-id"
 	private = Path(ctx.paths.keys_dir) / name
 	public = private.with_name(name + ".pub")
 	keyring = Path(ctx.paths.keyring_dir)
 	keyring.mkdir(parents=True, exist_ok=True)
 	if not public.exists():
 		if private.exists():
-			_write_missing_public_key(public, _public_key_from_private(private))
+			_write_missing_public_key(public, _public_key_from_private(private, generate))
 		elif records:
 			candidates = [record for record in records if record.get("port") == port]
 			if not candidates and len(records) == 1:
@@ -513,18 +494,17 @@ def _ensure_node_key(ctx: InstallerContext, name: str, records: list, port: int)
 			key_hash = base64.b64decode(candidates[0]["id"], validate=True)
 			if len(key_hash) != 32:
 				raise RuntimeError(f"Invalid existing {name} key ID")
-			data = _public_key_from_private(_keyring_key(keyring, key_hash))
+			data = _public_key_from_private(_keyring_key(keyring, key_hash), generate)
 			if hashlib.sha256(data).digest() != key_hash:
 				raise RuntimeError(f"Existing {name} key does not match validator configuration")
 			_write_missing_public_key(public, data)
 		else:
-			generate = ctx.paths.ton_bin_dir + "utils/generate-random-id"
 			subprocess.run([generate, "--mode", "keys", "--name", str(private)], check=True, stdout=subprocess.PIPE)
 	data = _read_public_key(public)
 	key_hash = hashlib.sha256(data).digest()
 	target = _keyring_key(keyring, key_hash)
 	if private.exists():
-		if _public_key_from_private(private) != data:
+		if _public_key_from_private(private, generate) != data:
 			raise RuntimeError(f"Existing private/public {name} keys do not match")
 		if target.exists():
 			if private.read_bytes() != target.read_bytes():
@@ -538,22 +518,22 @@ def _ensure_node_key(ctx: InstallerContext, name: str, records: list, port: int)
 		finally:
 			os.close(directory_fd)
 		private.unlink()
-	if not target.is_file() or _public_key_from_private(target) != data:
+	if not target.is_file() or _public_key_from_private(target, generate) != data:
 		raise RuntimeError(f"Missing or mismatched existing node key: {target}")
 	return base64.b64encode(key_hash).decode(), target
 
 
 def _ensure_client_key(ctx: InstallerContext) -> str:
+	generate = ctx.paths.ton_bin_dir + "utils/generate-random-id"
 	private = Path(ctx.paths.keys_dir) / "client"
 	public = private.with_name("client.pub")
 	if not public.exists():
 		if private.exists():
-			_write_missing_public_key(public, _public_key_from_private(private))
+			_write_missing_public_key(public, _public_key_from_private(private, generate))
 		else:
-			generate = ctx.paths.ton_bin_dir + "utils/generate-random-id"
 			subprocess.run([generate, "--mode", "keys", "--name", str(private)], check=True, stdout=subprocess.PIPE)
 	data = _read_public_key(public)
-	if not private.is_file() or _public_key_from_private(private) != data:
+	if not private.is_file() or _public_key_from_private(private, generate) != data:
 		raise RuntimeError(f"Missing or mismatched existing validator-console client key: {private}")
 	return base64.b64encode(hashlib.sha256(data).digest()).decode()
 
@@ -563,7 +543,7 @@ def _configure_container_validator_console(local: MyPyClass, ctx: InstallerConte
 	controls = vconfig.get("control")
 	if not isinstance(controls, list):
 		raise RuntimeError("Validator configuration has no valid control interfaces")
-	server_id, key = _ensure_node_key(ctx, "server", controls, ctx.ports.validator_console)
+	server_id, _ = _ensure_node_key(ctx, "server", controls, ctx.ports.validator_console)
 	client_id = _ensure_client_key(ctx)
 	matches = [control for control in controls if control.get("id") == server_id]
 	if len(matches) > 1:
@@ -587,8 +567,6 @@ def _configure_container_validator_console(local: MyPyClass, ctx: InstallerConte
 		client["permissions"] = 15
 	SetConfig(ctx.paths.vconfig_path, vconfig)
 	keys = Path(ctx.paths.keys_dir)
-	subprocess.run(["chown", f"{ctx.validator_user}:{ctx.validator_user}", str(key)], check=True)
-	subprocess.run(["chown", f"{ctx.user}:{ctx.user}", str(keys / "server.pub"), str(keys / "client"), str(keys / "client.pub")], check=True)
 	_start_validator(local)
 	mconfig = GetConfig(ctx.mconfig_path)
 	mconfig.validatorConsole = Dict(
@@ -609,7 +587,7 @@ def _configure_container_liteserver(local: MyPyClass, ctx: InstallerContext):
 	servers = vconfig.get("liteservers")
 	if not isinstance(servers, list):
 		raise RuntimeError("Validator configuration has no valid liteservers")
-	server_id, key = _ensure_node_key(ctx, "liteserver", servers, ctx.ports.liteserver)
+	server_id, _ = _ensure_node_key(ctx, "liteserver", servers, ctx.ports.liteserver)
 	matches = [server for server in servers if server.get("id") == server_id]
 	if len(matches) > 1:
 		raise RuntimeError("Validator configuration has multiple liteservers for the same key")
@@ -622,8 +600,6 @@ def _configure_container_liteserver(local: MyPyClass, ctx: InstallerContext):
 		servers.append(Dict(id=server_id, port=port))
 	SetConfig(ctx.paths.vconfig_path, vconfig)
 	public = str(Path(ctx.paths.keys_dir) / "liteserver.pub")
-	subprocess.run(["chown", f"{ctx.validator_user}:{ctx.validator_user}", str(key)], check=True)
-	subprocess.run(["chown", f"{ctx.user}:{ctx.user}", public], check=True)
 	_start_validator(local)
 	mconfig = GetConfig(ctx.mconfig_path)
 	mconfig.liteClient.liteServer = Dict(pubkeyPath=public, ip="127.0.0.1", port=port)
@@ -633,8 +609,9 @@ def _configure_container_liteserver(local: MyPyClass, ctx: InstallerContext):
 def FirstMytoncoreSettings(local: MyPyClass, ctx: InstallerContext):
 	local.add_log("start FirstMytoncoreSettings fuction", "debug")
 	user = ctx.user
+	container = is_container()
 
-	add2systemd(name="mytoncore", user=user, start=f"{sys.executable} -m mytoncore", force=not is_container())
+	add2systemd(name="mytoncore", user=user, start=f"{sys.executable} -m mytoncore", force=not container)
 
 	# Проверить конфигурацию
 	path = ctx.mconfig_path
@@ -642,19 +619,20 @@ def FirstMytoncoreSettings(local: MyPyClass, ctx: InstallerContext):
 		local.add_log(f"{path} already exist. Break FirstMytoncoreSettings fuction", "warning")
 		return
 
-	path2 = "/usr/local/bin/mytoncore/mytoncore.db"
-	if os.path.isfile(path2):
-		local.add_log(f"{path2}.db already exist. Break FirstMytoncoreSettings fuction", "warning")
-		return
+	if not container:
+		path2 = "/usr/local/bin/mytoncore/mytoncore.db"
+		if os.path.isfile(path2):
+			local.add_log(f"{path2}.db already exist. Break FirstMytoncoreSettings fuction", "warning")
+			return
 
-	#amazon bugfix
-	path1 = "/home/{user}/.local/".format(user=user)
-	path2 = path1 + "share/"
-	chownOwner = "{user}:{user}".format(user=user)
-	os.makedirs(path1, exist_ok=True)
-	os.makedirs(path2, exist_ok=True)
-	args = ["chown", chownOwner, path1, path2]
-	subprocess.run(args)
+		#amazon bugfix
+		path1 = "/home/{user}/.local/".format(user=user)
+		path2 = path1 + "share/"
+		chownOwner = "{user}:{user}".format(user=user)
+		os.makedirs(path1, exist_ok=True)
+		os.makedirs(path2, exist_ok=True)
+		args = ["chown", chownOwner, path1, path2]
+		subprocess.run(args)
 
 	# Подготовить папку mytoncore
 	mconfig_path = ctx.mconfig_path
@@ -688,9 +666,9 @@ def FirstMytoncoreSettings(local: MyPyClass, ctx: InstallerContext):
 	mconfig.paths = get_paths_dict(ctx.paths)
 	SetConfig(path=mconfig_path, data=mconfig)
 
-	# chown 1
-	args = ["chown", user + ':' + user, mconfigDir, mconfig_path]
-	subprocess.run(args)
+	if not container:
+		args = ["chown", user + ':' + user, mconfigDir, mconfig_path]
+		subprocess.run(args)
 
 	# start mytoncore
 	_start_mytoncore(local)
@@ -884,6 +862,8 @@ def EnableLiteServer(local: MyPyClass, ctx: InstallerContext):
 	_start_mytoncore(local)
 
 def CreateSymlinks(local: MyPyClass, ctx: InstallerContext):
+	if is_container():
+		return
 	local.add_log("start CreateSymlinks fuction", "debug")
 	cport = ctx.ports.validator_console
 

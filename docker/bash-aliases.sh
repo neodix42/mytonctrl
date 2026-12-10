@@ -1,8 +1,8 @@
 # Interactive Docker Bash shortcuts. Read configuration when invoked so port
 # changes and migrated installations use the active local node.
 _mytonctrl_work_dir() {
-    if [[ -r /run/mytonctrl-options.json ]]; then
-        jq -er '.TON_WORK_DIR | select(type == "string" and startswith("/"))' /run/mytonctrl-options.json
+    if [[ -r /run/mytonctrl/options.json ]]; then
+        jq -er '.TON_WORK_DIR | select(type == "string" and startswith("/"))' /run/mytonctrl/options.json
     else
         printf '%s\n' "${TON_WORK_DIR:-/var/ton-work}"
     fi
@@ -24,7 +24,7 @@ _mytonctrl_lite_client() {
     local work port
     work=$(_mytonctrl_work_dir) || return
     port=$(_mytonctrl_node_port "$work" liteservers) || return
-    /run/ton-active/bin/lite-client -p "$work/keys/liteserver.pub" \
+    /run/mytonctrl/ton-active/bin/lite-client -p "$work/keys/liteserver.pub" \
         -a "127.0.0.1:$port" -t 3 "$@"
 }
 
@@ -32,7 +32,7 @@ _mytonctrl_validator_console() {
     local work port
     work=$(_mytonctrl_work_dir) || return
     port=$(_mytonctrl_node_port "$work" control) || return
-    /run/ton-active/bin/validator-engine-console -k "$work/keys/client" \
+    /run/mytonctrl/ton-active/bin/validator-engine-console -k "$work/keys/client" \
         -p "$work/keys/server.pub" -a "127.0.0.1:$port" "$@"
 }
 

@@ -4,7 +4,6 @@ from ipaddress import IPv4Address
 import json
 import os
 import platform
-import pwd
 import random
 import re
 import shlex
@@ -13,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from urllib.request import urlopen
@@ -42,6 +42,18 @@ INITIALIZATION_SETTINGS = (
     "ADD_SHARD", "ARCHIVE_BLOCKS", "DUMP_CACHE_DIR", "DUMP_EXTRACT_THREADS",
     "DUMP_VALIDATE_BEFORE_EXTRACT", "CUSTOM_PARAMETERS", "VERBOSITY",
 )
+RUNTIME_DIR = "/run/mytonctrl"
+
+
+def matching_identity(saved, requested):
+    # Old default installations recorded root even though node files already
+    # belonged to validator. Both settings select the same runtime user now.
+    def normalize(identity):
+        if isinstance(identity, dict) and identity.get("MTC_USER") == "root":
+            return {**identity, "MTC_USER": "validator"}
+        return identity
+
+    return normalize(saved) == normalize(requested)
 
 
 def write_json(path, value):
@@ -61,7 +73,7 @@ def resume_settings(env, pending, identity):
     if text:
         try:
             value = json.loads(text)
-            if value["version"] != 1 or value["identity"] != identity:
+            if value["version"] != 1 or not matching_identity(value["identity"], identity):
                 raise ValueError("Persisted initialization paths/user differ from .env")
             settings = value["installer_environment"]
             if not isinstance(settings, dict) or any(
@@ -149,10 +161,18 @@ def validate_artifacts(binaries, fift, smartcont):
             raise ValueError(f"Missing TON runtime resource: {path}")
 
 
-def snapshot_artifacts(sources, target=Path("/run/ton-active")):
+def remove_snapshot(target):
+    # Only directories need write permission to remove a sealed snapshot.
+    for directory, _, _ in os.walk(target):
+        path = Path(directory)
+        path.chmod(path.stat().st_mode | 0o700)
+    shutil.rmtree(target)
+
+
+def snapshot_artifacts(sources, target=Path(RUNTIME_DIR) / "ton-active"):
     # Never execute through `current` or a volume that an exporter may overwrite.
     if target.exists():
-        shutil.rmtree(target)
+        remove_snapshot(target)
     for source, name in zip(sources, ("bin", "fift", "smartcont")):
         shutil.copytree(source, target / name)
     # Keep the reported image tied to these binaries, even after another export.
@@ -206,7 +226,7 @@ def installer_args(env, validate_backup=True):
             raise ValueError("ARCHIVE=true requires MODE=liteserver")
         env.update(ARCHIVE_BLOCKS="1", ARCHIVE_TTL="-1")
         env.pop("STATE_TTL", None)
-    args = ["-u", env.get("MTC_USER", "root"), "-t", str(boolean(env, "TELEMETRY", True)).lower(),
+    args = ["-u", "validator", "-t", str(boolean(env, "TELEMETRY", True)).lower(),
             "--dump", str(boolean(env, "DUMP")).lower(), "-m", mode,
             "--only-mtc", str(only_mtc).lower(), "--only-node", str(only_node).lower(),
             "--backup", backup]
@@ -252,6 +272,11 @@ def link(path, target):
 def prepare_layout(env, active, state):
     binaries = directory(env, "BIN_DIR", "/usr/bin") / "ton"
     resources = directory(env, "SRC_DIR", "/usr/src") / "ton/crypto"
+    # The default compatibility paths are image symlinks to writable runtime
+    # directories. Custom paths must already have a writable parent.
+    runtime = Path(RUNTIME_DIR)
+    (runtime / "bin").mkdir(exist_ok=True)
+    (runtime / "src").mkdir(exist_ok=True)
     binaries.mkdir(parents=True, exist_ok=True)
     for binary in (active / "bin").iterdir():
         if binary.is_file():
@@ -262,44 +287,9 @@ def prepare_layout(env, active, state):
         link(binaries / name, state / name)
     os.environ["FIFTPATH"] = f"{resources}/fift/lib:{resources}/smartcont"
     for name in ("mytoncore", "mytonctrl"):
-        data = state / name
-        data.mkdir(exist_ok=True)
-        link(Path("/usr/local/bin") / name, data)
-    user = env.get("MTC_USER", "root")
-    if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
-        raise ValueError("MTC_USER must be a Linux username")
-    try:
-        account = pwd.getpwnam(user)
-    except KeyError:
-        subprocess.run(["useradd", "--create-home", "--shell", "/bin/bash", user], check=True)
-        account = pwd.getpwnam(user)
-    if account.pw_uid:
-        for name in ("mytoncore", "mytonctrl"):
-            link(Path(account.pw_dir) / ".local/share" / name, state / name)
-            shutil.chown(state / name, user=user)
-            for child in (state / name).rglob("*"):
-                if not child.is_symlink():
-                    shutil.chown(child, user=user)
-        # Runtime console and privileged service commands use sudo without prompts.
-        Path("/etc/sudoers.d/mytonctrl").write_text(
-            f"Defaults:{user} secure_path=/opt/mytonctrl/bin:/opt/mytonctrl/venv/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            f'Defaults:{user} env_keep += "MYTONCTRL_CONTAINER MYTONCTRL_SERVICE_ENABLED_DIR '
-            'MYTONCTRL_SERVICE_UNIT_DIR MYTONCTRL_SUPERVISOR_CONFIG_DIR MYTONCTRL_SUPERVISOR_SOCKET FIFTPATH"\n'
-            f"{user} ALL=(root) NOPASSWD: ALL\n")
-        Path("/etc/sudoers.d/mytonctrl").chmod(0o440)
-    work = state.parent
-    # A previous image or root-run first configuration may own node logs/state.
-    # Repair node ownership without changing the controller user's databases.
-    for node_path in (work / "db", work / "keys", *work.glob("log*")):
-        if node_path.exists() and not node_path.is_symlink():
-            shutil.chown(node_path, user="validator", group="validator")
-    services = state / "services"
-    services.mkdir(exist_ok=True)
-    units = Path("/etc/systemd/system")
-    if units.is_dir() and not units.is_symlink():
-        # Image contains only distro unit files; use the controller's persisted units.
-        shutil.rmtree(units)
-    link(units, services)
+        (state / name).mkdir(exist_ok=True)
+    (state / "services").mkdir(exist_ok=True)
+    link(runtime / "work", state.parent)
 
 
 def global_config(env, state):
@@ -402,6 +392,8 @@ def main():
     command = argv.pop(0) if argv and not argv[0].startswith("-") else "run"
     if command not in ("run", "check", "console"):
         raise ValueError("Usage: image [run | check | console <mytonctrl arguments>]")
+    if (os.getuid(), os.getgid()) != (1000, 1000):
+        raise ValueError("MyTonCtrl must run as validator (UID and GID 1000)")
     env = installation_environment(os.environ, argv if command != "console" else ())
     for name in ("AUTHOR", "REPO", "BRANCH", "NODE_REPO", "NODE_VERSION", "MYTONCTRL_VERSION"):
         if env.get(name):
@@ -417,32 +409,39 @@ def main():
         print(json.dumps({"settings": settings, "installer_args": args}, indent=2))
         return
     sources = artifact_sources(env)
-    active = snapshot_artifacts(sources)
-    check_binaries(active)
     if command == "check":
+        with tempfile.TemporaryDirectory() as temporary:
+            active = Path(temporary) / "ton-active"
+            try:
+                check_binaries(snapshot_artifacts(sources, active))
+            finally:
+                if active.exists():
+                    remove_snapshot(active)
         print("TON artifact mounts and runtime dependencies are ready.", flush=True)
         return
-    if os.getuid() != 0:
-        raise ValueError("The container entrypoint must run as root; set MTC_USER for controller service ownership")
     custom_validator_args(env)
     work = directory(env, "TON_WORK_DIR", "/var/ton-work")
     default_work = Path("/var/ton-work")
     if work != default_work and mounted(default_work) and not mounted(work):
         # Compose can keep a fixed data mount while -W selects its in-container alias.
         link(work, default_work)
-    work.mkdir(parents=True, exist_ok=True)
     state = work / "controller"
-    state.mkdir(exist_ok=True)
-    lock = (state / ".container.lock").open("w")
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        state.mkdir(exist_ok=True)
+        lock = (state / ".container.lock").open("a")
+    except PermissionError as error:
+        raise ValueError(f"{work} must be writable by UID and GID 1000. "
+                         "Run the volume ownership init step before startup.") from error
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise ValueError("Another MyTonCtrl container is already using this TON_WORK_DIR") from None
     initialized = state / "initialized.json"
     identity = {name: env.get(name, default) for name, default in
-                (("MTC_USER", "root"), ("BIN_DIR", "/usr/bin"), ("SRC_DIR", "/usr/src"),
+                (("MTC_USER", "validator"), ("BIN_DIR", "/usr/bin"), ("SRC_DIR", "/usr/src"),
                  ("TON_WORK_DIR", "/var/ton-work"))}
-    if initialized.exists() and json.loads(initialized.read_text()) != identity:
+    if initialized.exists() and not matching_identity(json.loads(initialized.read_text()), identity):
         raise ValueError("Persisted controller paths/user differ from .env; retain the original installation settings")
     pending = state / ".initializing"
     if initialized.exists():
@@ -450,9 +449,12 @@ def main():
         # must not rerun installation or block an otherwise complete node.
         pending.unlink(missing_ok=True)
     else:
-        resume_settings(env, pending, identity)
+        if not resume_settings(env, pending, identity) and identity["MTC_USER"] not in ("root", "validator"):
+            raise ValueError("New installations use validator (UID and GID 1000)")
         args = installer_args(env)
         custom_validator_args(env)
+    active = snapshot_artifacts(sources)
+    check_binaries(active)
     if not initialized.exists():
         check_requirements(env)
         backup = env.get("BACKUP") or "none"
@@ -469,14 +471,16 @@ def main():
         if name not in env:
             os.environ.pop(name, None)
     os.environ.update(env)
+    os.environ.update(HOME="/home/validator", USER="validator", LOGNAME="validator", XDG_DATA_HOME=str(state))
     prepare_layout(env, active, state)
-    Path("/run/mytonctrl-options.json").write_text(json.dumps({
-        "MTC_USER": env["MTC_USER"], "TON_WORK_DIR": env["TON_WORK_DIR"],
+    runtime = Path(RUNTIME_DIR)
+    write_json(runtime / "options.json", {
+        "TON_WORK_DIR": str(work),
         "MYTONCTRL_SKIP_STARTUP_CHECKS": env.get("MYTONCTRL_SKIP_STARTUP_CHECKS", "false"),
-    }))
+    })
     os.environ["MYTONCTRL_SERVICE_ENABLED_DIR"] = str(state / "enabled")
     global_config(env, state)
-    Path("/run/mytonctrl-supervisor").mkdir(exist_ok=True)
+    (runtime / "supervisor").mkdir(exist_ok=True)
     children = []
     stopping = False
 
@@ -492,7 +496,8 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    Path("/run/supervisor.sock").unlink(missing_ok=True)
+    socket = runtime / "supervisor.sock"
+    socket.unlink(missing_ok=True)
     supervisor = subprocess.Popen(["/usr/bin/supervisord", "-n", "-c", "/etc/supervisor/mytonctrl.conf"],
                                   start_new_session=True)
     children.append(supervisor)
@@ -500,7 +505,7 @@ def main():
         for _ in range(100):
             if supervisor.poll() is not None or stopping:
                 raise RuntimeError("Service supervisor exited during startup")
-            if Path("/run/supervisor.sock").exists():
+            if socket.exists():
                 break
             time.sleep(0.1)
         else:
