@@ -169,6 +169,8 @@ def test_changed_verified_archive_requires_fresh_checksum_and_preserves_corrupti
     state["verified_file"] = dump.dump_file_fingerprint(str(archive))
     dump.write_dump_state(str(harness.cache), state)
     archive.write_bytes(b"x" * len(ARCHIVE_BYTES))
+    # An immediate same-size rewrite can land in the same filesystem clock tick.
+    os.utime(archive, ns=(0, state["verified_file"]["mtime_ns"] - 2_000_000_000))
     monkeypatch.setattr(dump, "get_dump_metadata", forbidden)
     monkeypatch.setattr(dump, "extract_dump", forbidden)
     assert not dump.download_dump(harness.local, harness.ctx)
