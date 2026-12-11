@@ -1,7 +1,10 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
 import tempfile
 import sys
@@ -23,6 +26,7 @@ def load_script(name):
 entrypoint = load_script("entrypoint")
 console = load_script("console")
 docker_args = load_script("mytonctrl_docker_args")
+TEST_DIGEST = "a" * 64
 
 
 class EntrypointTests(unittest.TestCase):
@@ -45,20 +49,33 @@ class EntrypointTests(unittest.TestCase):
             (sources[2] / name).write_text("original contract")
         return sources
 
+    def artifact_digest(self, sources):
+        return subprocess.run(
+            ["/bin/bash", "-euo", "pipefail", "-c",
+             "{ find bin fift smartcont -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --zero --; "
+             "find bin fift smartcont -printf '%y %m %p\\0' | LC_ALL=C sort -z; } | sha256sum"],
+            cwd=sources[0].parent, check=True, capture_output=True, text=True,
+        ).stdout.split()[0]
+
     def test_snapshot_keeps_binaries_and_resources_when_provider_updates(self):
         sources = self.artifacts(self.root / "provider")
         metadata = sources[0].parent / "image-ref"
-        metadata.write_text("ghcr.io/ton-blockchain/ton:running\n")
-        active = entrypoint.snapshot_artifacts(sources, self.root / "active")
+        metadata.write_text("unverified-source:latest\n")
+        image_ref = f"ghcr.io/ton-blockchain/ton@sha256:{TEST_DIGEST}"
+        digest = self.artifact_digest(sources)
+        active = entrypoint.snapshot_artifacts(sources, digest, self.root / "active", image_ref)
         (sources[0] / "validator-engine").write_text("new executable")
         (sources[1] / "TonUtil.fif").write_text("new library")
         metadata.write_text("ghcr.io/ton-blockchain/ton:new\n")
         self.assertEqual((active / "bin/validator-engine").read_text(), "original executable")
         self.assertEqual((active / "fift/TonUtil.fif").read_text(), "original library")
         self.assertEqual((active / "bin/validator-engine").stat().st_mode & 0o222, 0)
-        self.assertEqual((active / "image-ref").read_text(), "ghcr.io/ton-blockchain/ton:running\n")
+        self.assertEqual((active / "image-ref").read_text(), image_ref + "\n")
         self.assertEqual((active / "image-ref").stat().st_mode & 0o222, 0)
-        entrypoint.snapshot_artifacts(sources, active)
+        with self.assertRaisesRegex(ValueError, "TON artifact digest mismatch"):
+            entrypoint.snapshot_artifacts(sources, digest, active)
+        self.assertEqual((active / "bin/validator-engine").read_text(), "original executable")
+        entrypoint.snapshot_artifacts(sources, self.artifact_digest(sources), active)
         self.assertEqual((active / "bin/validator-engine").read_text(), "new executable")
         self.assertEqual(active.stat().st_mode & 0o222, 0)
 
@@ -66,15 +83,93 @@ class EntrypointTests(unittest.TestCase):
         sources = self.artifacts(self.root / "native")
         env = dict(zip(("TON_BINARIES_DIR", "FIFT_LIB_DIR", "TON_SMARTCONT_DIR"), map(str, sources)))
         env["TON_ARTIFACTS_DIR"] = str(self.root / "absent")
-        with patch.object(entrypoint, "mounted", return_value=True):
-            self.assertEqual(entrypoint.artifact_sources(env), sources)
-        active = entrypoint.snapshot_artifacts(sources, self.root / "active")
+        digest = self.artifact_digest(sources)
+        with patch.object(entrypoint, "artifact_mounts", return_value={source: ["ro"] for source in sources}):
+            self.assertEqual(entrypoint.artifact_sources(env, digest), sources)
+        active = entrypoint.snapshot_artifacts(sources, digest, self.root / "active")
         self.assertFalse((active / "image-ref").exists())
 
     def test_missing_mount_fails_before_creating_runtime_or_state(self):
         with self.assertRaisesRegex(ValueError, "Missing TON artifact mount"):
-            entrypoint.artifact_sources({"TON_BINARIES_DIR": str(self.root / "missing")})
+            entrypoint.artifact_sources({"TON_BINARIES_DIR": str(self.root / "missing")}, TEST_DIGEST)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_writable_artifact_mount_is_rejected(self):
+        sources = self.artifacts(self.root / "native")
+        env = dict(zip(("TON_BINARIES_DIR", "FIFT_LIB_DIR", "TON_SMARTCONT_DIR"), map(str, sources)))
+        env["TON_ARTIFACTS_DIR"] = str(self.root / "absent")
+        parent = sources[0].parent
+        with patch.object(entrypoint, "artifact_mounts", return_value={parent: ["ro"], sources[0]: ["rw"]}), \
+             self.assertRaisesRegex(ValueError, "must be read-only"):
+            entrypoint.artifact_sources(env, TEST_DIGEST)
+
+    def test_expected_digest_is_required(self):
+        for value in ("", "bad", "a" * 63, " " + TEST_DIGEST):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "TON_ARTIFACTS_SHA256"):
+                entrypoint.expected_artifact_digest({"TON_ARTIFACTS_SHA256": value})
+        self.assertEqual(entrypoint.expected_artifact_digest({"TON_ARTIFACTS_SHA256": "sha256:" + TEST_DIGEST}),
+                         TEST_DIGEST)
+
+    def test_snapshot_rejects_changes_to_mode_and_tree(self):
+        sources = self.artifacts(self.root / "provider")
+        digest = self.artifact_digest(sources)
+        target = self.root / "active"
+        resource = sources[1] / "Fift.fif"
+        for path, mutate, restore in (
+            (resource, lambda p: p.chmod(0o755), lambda p: p.chmod(0o644)),
+            (sources[2] / "extra", Path.mkdir, Path.rmdir),
+            (sources[0] / "extra", Path.touch, Path.unlink),
+        ):
+            with self.subTest(path=path):
+                mutate(path)
+                with self.assertRaisesRegex(ValueError, "TON artifact digest mismatch"):
+                    entrypoint.snapshot_artifacts(sources, digest, target)
+                self.assertFalse(target.exists())
+                self.assertFalse((self.root / ".active.staging").exists())
+                restore(path)
+
+    def test_interrupted_snapshot_is_cleaned_up_on_retry(self):
+        sources = self.artifacts(self.root / "provider")
+        interrupted = self.root / ".active.staging"
+        (interrupted / "bin").mkdir(parents=True)
+        (interrupted / "bin/obsolete").write_text("incomplete snapshot")
+        (interrupted / "bin").chmod(0o555)
+        interrupted.chmod(0o555)
+        target = self.root / "active"
+        entrypoint.snapshot_artifacts(sources, self.artifact_digest(sources), target)
+        self.assertFalse(interrupted.exists())
+        self.assertFalse((target / "bin/obsolete").exists())
+        self.assertTrue((target / "bin/validator-engine").is_file())
+
+    def test_snapshot_rejects_links_and_special_files(self):
+        sources = self.artifacts(self.root / "provider")
+        digest = self.artifact_digest(sources)
+        extra = sources[2] / "extra"
+        for create in (lambda: extra.symlink_to(sources[1] / "Fift.fif"),
+                       lambda: os.link(sources[1] / "Fift.fif", extra), lambda: os.mkfifo(extra)):
+            create()
+            try:
+                with self.assertRaisesRegex(ValueError, "link|special file"):
+                    entrypoint.snapshot_artifacts(sources, digest, self.root / "active")
+            finally:
+                extra.unlink()
+
+    def test_check_reads_elf_metadata_without_running_mounted_binaries(self):
+        sources = self.artifacts(self.root / "provider")
+        for name in entrypoint.REQUIRED_BINARIES:
+            shutil.copyfile("/bin/true", sources[0] / name)
+        active = entrypoint.snapshot_artifacts(sources, self.artifact_digest(sources), self.root / "active")
+        commands = []
+
+        def run(argv, **kwargs):
+            commands.append(argv[0])
+            self.assertIn(argv[0], ("/usr/bin/readelf", "/sbin/ldconfig"))
+            return real_run(argv, **kwargs)
+
+        real_run = subprocess.run
+        with patch.object(entrypoint.subprocess, "run", side_effect=run):
+            entrypoint.check_binaries(active)
+        self.assertEqual(commands.count("/usr/bin/readelf"), len(entrypoint.REQUIRED_BINARIES))
 
     def test_blank_or_missing_public_ip_is_detected_before_installation(self):
         for value in (None, "", " \t"):
@@ -189,7 +284,7 @@ class EntrypointTests(unittest.TestCase):
              patch.object(entrypoint, "check_binaries"), \
              patch.object(entrypoint.os, "getuid", return_value=1000), \
              patch.object(entrypoint.os, "getgid", return_value=1000), \
-             patch.object(entrypoint.os, "environ", {}), \
+             patch.object(entrypoint.os, "environ", {"TON_ARTIFACTS_SHA256": TEST_DIGEST}), \
              patch.object(entrypoint, "mounted", return_value=False), \
              patch.object(entrypoint, "check_requirements"), \
              patch.object(entrypoint, "detect_public_ip", side_effect=OSError("discovery unavailable")), \
@@ -261,7 +356,7 @@ class EntrypointTests(unittest.TestCase):
                      patch.object(entrypoint, "check_binaries"), \
                      patch.object(entrypoint.os, "getuid", return_value=1000), \
                      patch.object(entrypoint.os, "getgid", return_value=1000), \
-                     patch.object(entrypoint.os, "environ", dict(env)), \
+                     patch.object(entrypoint.os, "environ", {**env, "TON_ARTIFACTS_SHA256": TEST_DIGEST}), \
                      patch.object(entrypoint.os, "killpg"), \
                      patch.object(entrypoint.signal, "signal"), \
                      patch.object(entrypoint, "mounted", return_value=False), \
@@ -282,16 +377,17 @@ class EntrypointTests(unittest.TestCase):
 
     def test_release_is_pinned_once_and_cannot_escape_volume(self):
         root = self.root / "artifacts"
-        release = root / "releases/first"
+        release = root / "releases" / TEST_DIGEST
         sources = self.artifacts(release)
-        (root / "current").symlink_to("releases/first")
-        with patch.object(entrypoint, "mounted", return_value=True):
-            selected = entrypoint.artifact_sources({"TON_ARTIFACTS_DIR": str(root)})
+        (root / "current").symlink_to(f"releases/{TEST_DIGEST}")
+        with patch.object(entrypoint, "artifact_mounts", return_value={root: ["ro"]}):
+            selected = entrypoint.artifact_sources({"TON_ARTIFACTS_DIR": str(root)}, TEST_DIGEST)
         self.assertEqual(selected, sources)
-        (root / "current").unlink()
-        (root / "current").symlink_to(self.root)
-        with self.assertRaisesRegex(ValueError, "must stay inside"):
-            entrypoint.artifact_sources({"TON_ARTIFACTS_DIR": str(root)})
+        for untrusted in (self.root, "releases/dangling"):
+            (root / "current").unlink()
+            (root / "current").symlink_to(untrusted)
+            with self.assertRaisesRegex(ValueError, "does not match TON_ARTIFACTS_SHA256"):
+                entrypoint.artifact_sources({"TON_ARTIFACTS_DIR": str(root)}, TEST_DIGEST)
 
     def test_missing_fift_resources_are_required_alongside_executables(self):
         sources = self.artifacts(self.root / "native")

@@ -1,5 +1,6 @@
 """Bootstrap MyTonCtrl from externally supplied TON artifacts, then supervise it."""
 import fcntl
+import hashlib
 from ipaddress import IPv4Address
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -43,6 +45,8 @@ INITIALIZATION_SETTINGS = (
     "DUMP_VALIDATE_BEFORE_EXTRACT", "CUSTOM_PARAMETERS", "VERBOSITY",
 )
 RUNTIME_DIR = "/run/mytonctrl"
+ARTIFACT_DIRECTORIES = ("bin", "fift", "smartcont")
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 def matching_identity(saved, requested):
@@ -131,29 +135,52 @@ def mounted(path):
     return any(os.path.ismount(parent) for parent in (path, *path.parents) if parent != Path("/"))
 
 
-def artifact_sources(env):
+def expected_artifact_digest(env):
+    value = env.get("TON_ARTIFACTS_SHA256", "").removeprefix("sha256:")
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("Set TON_ARTIFACTS_SHA256 to the trusted TON artifact digest (64 lowercase hex characters)")
+    return value
+
+
+def artifact_mounts():
+    # Read the kernel's per-mount flags. statvfs can lose bind-mount flags
+    # under user-mode emulation, and the backing filesystem can remain writable.
+    mounts = {}
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split(" - ", 1)[0].split()
+        mountpoint = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4])
+        mounts[Path(mountpoint)] = fields[5].split(",")
+    return mounts
+
+
+def artifact_sources(env, expected_digest):
     root = directory(env, "TON_ARTIFACTS_DIR", "/ton-artifacts")
-    if (root / "current").exists():
-        release = (root / "current").resolve(strict=True)
-        if root.resolve() not in release.parents:
-            raise ValueError("TON current release must stay inside TON_ARTIFACTS_DIR")
-        sources = (release / "bin", release / "fift", release / "smartcont")
+    current = root / "current"
+    if current.is_symlink() or current.exists():
+        if not current.is_symlink() or os.readlink(current) != f"releases/{expected_digest}":
+            raise ValueError("TON current release does not match TON_ARTIFACTS_SHA256")
+        release = root / "releases" / expected_digest
+        sources = tuple(release / name for name in ARTIFACT_DIRECTORIES)
     else:
         sources = (directory(env, "TON_BINARIES_DIR", "/ton-source/bin"),
                    directory(env, "FIFT_LIB_DIR", "/ton-source/fift"),
                    directory(env, "TON_SMARTCONT_DIR", "/ton-source/smartcont"))
+    mounts = artifact_mounts()
     for source in sources:
-        if not source.is_dir() or not mounted(source):
+        flags = next((mounts[path] for path in (source, *source.parents)
+                      if path != Path("/") and path in mounts), None)
+        if not source.is_dir() or flags is None:
             raise ValueError(f"Missing TON artifact mount: {source}. Mount official TON binaries, "
                              "Fift libraries and smart contracts read-only; see docker/README.md.")
-    validate_artifacts(*sources)
+        if "ro" not in flags:
+            raise ValueError(f"TON artifact mount must be read-only: {source}")
     return sources
 
 
 def validate_artifacts(binaries, fift, smartcont):
     for name in REQUIRED_BINARIES:
         path = binaries / name
-        if not path.is_file() or not os.access(path, os.X_OK):
+        if not path.is_file() or not (path.stat().st_mode & stat.S_IXUSR):
             raise ValueError(f"Missing executable TON binary: {path}")
     for path in (fift / "Fift.fif", fift / "TonUtil.fif", fift / "Asm.fif",
                  smartcont / "wallet-v3.fif", smartcont / "validator-elect-signed.fif"):
@@ -162,6 +189,9 @@ def validate_artifacts(binaries, fift, smartcont):
 
 
 def remove_snapshot(target):
+    if target.is_symlink():
+        target.unlink()
+        return
     # Only directories need write permission to remove a sealed snapshot.
     for directory, _, _ in os.walk(target):
         path = Path(directory)
@@ -169,41 +199,137 @@ def remove_snapshot(target):
     shutil.rmtree(target)
 
 
-def snapshot_artifacts(sources, target=Path(RUNTIME_DIR) / "ton-active"):
-    # Never execute through `current` or a volume that an exporter may overwrite.
-    if target.exists():
-        remove_snapshot(target)
-    for source, name in zip(sources, ("bin", "fift", "smartcont")):
-        shutil.copytree(source, target / name)
-    # Keep the reported image tied to these binaries, even after another export.
-    if sources and all(source.parent == sources[0].parent for source in sources):
-        metadata = sources[0].parent / "image-ref"
-        if metadata.is_file():
-            shutil.copyfile(metadata, target / "image-ref")
-    validate_artifacts(target / "bin", target / "fift", target / "smartcont")
-    for path in target.rglob("*"):
-        path.chmod(path.stat().st_mode & ~0o222)
-    target.chmod(0o555)
-    return target
+def open_artifact_directory(path):
+    """Open each component without following symlinks outside the intended mount."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"Expected an absolute TON artifact directory: {path}")
+    fd = os.open(path.anchor, DIRECTORY_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            child_fd = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child_fd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def artifact_mode(info, path):
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o7000:
+        raise ValueError(f"Unexpected special permissions on TON artifact: {path}")
+    return mode
+
+
+def copy_artifact_file(source_fd, name, target, relative):
+    # Inspect a stable descriptor before opening it for reading. A writer on
+    # the producer side could otherwise replace a regular file with a device.
+    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=source_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"Expected a regular TON artifact without links: {relative}")
+        mode = artifact_mode(info, relative)
+        digest = hashlib.sha256()
+        with open(f"/proc/self/fd/{fd}", "rb") as source, target.open("xb") as snapshot:
+            while data := source.read(1024 * 1024):
+                snapshot.write(data)
+                digest.update(data)
+        target.chmod(mode & ~0o222)
+        return digest.hexdigest().encode(), mode
+    finally:
+        os.close(fd)
+
+
+def copy_artifact_tree(source_fd, target, relative, checksums, modes):
+    mode = artifact_mode(os.fstat(source_fd), relative)
+    modes.append(f"d {mode:o} ".encode() + os.fsencode(relative))
+    target.mkdir(mode=0o700)
+    for name in os.listdir(source_fd):
+        path = relative / name
+        info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            child_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=source_fd)
+            try:
+                copy_artifact_tree(child_fd, target / name, path, checksums, modes)
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(info.st_mode):
+            checksum, file_mode = copy_artifact_file(source_fd, name, target / name, path)
+            encoded = os.fsencode(path)
+            checksums[encoded] = checksum
+            modes.append(f"f {file_mode:o} ".encode() + encoded)
+        else:
+            raise ValueError(f"Unexpected link or special file in TON artifacts: {path}")
+    target.chmod(mode & ~0o222)
+
+
+def snapshot_artifacts(sources, expected_digest, target=Path(RUNTIME_DIR) / "ton-active", image_ref=None):
+    # Commit the private snapshot only after hashing the exact bytes written to it.
+    # Startup holds the work lock. Checks use a separate temporary directory.
+    stage = target.with_name(f".{target.name}.staging")
+    if stage.exists() or stage.is_symlink():
+        remove_snapshot(stage)
+    stage.mkdir(mode=0o700)
+    try:
+        checksums = {}
+        modes = []
+        for source, name in zip(sources, ARTIFACT_DIRECTORIES):
+            fd = open_artifact_directory(source)
+            try:
+                copy_artifact_tree(fd, stage / name, Path(name), checksums, modes)
+            finally:
+                os.close(fd)
+        digest = hashlib.sha256()
+        for path, checksum in sorted(checksums.items()):
+            digest.update(checksum + b"  " + path + b"\0")
+        for mode in sorted(modes):
+            digest.update(mode + b"\0")
+        actual = digest.hexdigest()
+        if actual != expected_digest:
+            raise ValueError(f"TON artifact digest mismatch: expected {expected_digest}, got {actual}")
+        validate_artifacts(*(stage / name for name in ARTIFACT_DIRECTORIES))
+        if image_ref and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image_ref):
+            (stage / "image-ref").write_text(image_ref + "\n")
+            (stage / "image-ref").chmod(0o444)
+        stage.chmod(0o555)
+        if target.exists():
+            remove_snapshot(target)
+        stage.rename(target)
+        return target
+    finally:
+        if stage.exists():
+            remove_snapshot(stage)
 
 
 def check_binaries(active):
+    architecture = platform.machine()
+    machine = {"x86_64": 62, "aarch64": 183}.get(architecture)
+    if machine is None:
+        raise ValueError(f"Unsupported controller architecture: {architecture}")
+    tool_env = {"LC_ALL": "C"}
+    cache = subprocess.run(["/sbin/ldconfig", "-p"], capture_output=True, text=True,
+                           env=tool_env, check=True)
+    libraries = set(re.findall(r"^\s+(\S+)\s+\([^\n]*\) => ", cache.stdout, re.MULTILINE))
     for name in REQUIRED_BINARIES:
         binary = active / "bin" / name
         with binary.open("rb") as stream:
-            header = stream.read(20)
-        if header[:4] != b"\x7fELF":
-            raise ValueError(f"{binary} is not a Linux ELF binary")
-        machine = {"x86_64": 62, "aarch64": 183}.get(platform.machine())
-        byteorder = "little" if header[5] == 1 else "big"
-        if machine and int.from_bytes(header[18:20], byteorder) != machine:
-            raise ValueError(f"{binary} does not match controller architecture {platform.machine()}")
-        result = subprocess.run(["ldd", str(binary)], capture_output=True, text=True)
-        if "not found" in result.stdout + result.stderr:
-            raise ValueError(f"Missing runtime libraries for {binary}: {result.stdout}{result.stderr}")
-    result = subprocess.run([str(active / "bin/validator-engine"), "--version"],
-                            capture_output=True, text=True, check=True)
-    print(result.stdout.strip(), flush=True)
+            header = stream.read(64)
+        if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                or int.from_bytes(header[16:18], "little") not in (2, 3)):
+            raise ValueError(f"{binary} is not a supported 64-bit little-endian ELF executable")
+        if int.from_bytes(header[18:20], "little") != machine:
+            raise ValueError(f"{binary} does not match controller architecture {architecture}")
+        result = subprocess.run(["/usr/bin/readelf", "-lWd", str(binary)], capture_output=True,
+                                text=True, env=tool_env, check=True)
+        interpreter = re.search(r"\[Requesting program interpreter: ([^\]]+)\]", result.stdout)
+        if interpreter and not Path(interpreter[1]).is_file():
+            raise ValueError(f"Missing ELF interpreter for {binary}: {interpreter[1]}")
+        needed = set(re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", result.stdout))
+        missing = sorted(needed - libraries)
+        if missing:
+            raise ValueError(f"Missing declared runtime libraries for {binary}: {', '.join(missing)}")
 
 
 def installer_args(env, validate_backup=True):
@@ -408,16 +534,18 @@ def main():
         ) if key in env}
         print(json.dumps({"settings": settings, "installer_args": args}, indent=2))
         return
-    sources = artifact_sources(env)
+    digest = expected_artifact_digest(os.environ)
+    image_ref = os.environ.get("TON_IMAGE_REF")
+    sources = artifact_sources(env, digest)
     if command == "check":
         with tempfile.TemporaryDirectory() as temporary:
             active = Path(temporary) / "ton-active"
             try:
-                check_binaries(snapshot_artifacts(sources, active))
+                check_binaries(snapshot_artifacts(sources, digest, active, image_ref))
             finally:
                 if active.exists():
                     remove_snapshot(active)
-        print("TON artifact mounts and runtime dependencies are ready.", flush=True)
+        print("TON artifact digest, ELF architecture and declared runtime libraries verified.", flush=True)
         return
     custom_validator_args(env)
     work = directory(env, "TON_WORK_DIR", "/var/ton-work")
@@ -453,7 +581,7 @@ def main():
             raise ValueError("New installations use validator (UID and GID 1000)")
         args = installer_args(env)
         custom_validator_args(env)
-    active = snapshot_artifacts(sources)
+    active = snapshot_artifacts(sources, digest, image_ref=image_ref)
     check_binaries(active)
     if not initialized.exists():
         check_requirements(env)

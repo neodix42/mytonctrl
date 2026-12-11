@@ -837,7 +837,7 @@ class MigrationFixture(unittest.TestCase):
         elif storage == "directory":
             answers.append("no" if fail_at == "directory-cancel" else "yes")
         answers.extend((str(work_directory or "") if storage == "directory" else work_volume,
-                        "", "", "yes"))
+                        "", "ghcr.io/ton-blockchain/ton@sha256:" + "a" * 64, "b" * 64, "yes"))
         if existing_env is not None:
             answers.append(env_consent)
         answers.extend(("yes", "yes"))
@@ -904,6 +904,11 @@ class MigrationFixture(unittest.TestCase):
                     raise self.wizard.MigrationError("injected image pull failure")
                 if operation == ["pull"]:
                     state["pulled"] = True
+                if operation[-2:] == ["mytonctrl", "check"]:
+                    self.assertTrue(state["writer_running"])
+                    self.assertTrue(state["container_running"])
+                    if fail_at == "artifact-check":
+                        raise self.wizard.MigrationError("injected artifact verification failure")
                 if operation and operation[0] == "up":
                     (wizard.work_path / "controller/initialized.json").write_text("{}")
                     for name, updates in (("controller/mytoncore/mytoncore.db", runtime_core_update),
@@ -1053,26 +1058,20 @@ class MigrationFixture(unittest.TestCase):
         state["output"] = output.getvalue()
         return wizard, calls, state
 
-    def assert_default_ton_image(self, machine, architecture):
-        with mock.patch.object(self.wizard.platform, "machine", return_value=machine):
-            wizard, _, _ = self.exercise_wizard()
-        expected = "ghcr.io/ton-blockchain/ton:v2026.08-" + architecture
+    def test_verified_ton_image_and_artifact_digest_are_saved(self):
+        wizard, _, _ = self.exercise_wizard()
+        expected = "ghcr.io/ton-blockchain/ton@sha256:" + "a" * 64
         env = self.wizard.parse_env((wizard.root / "deployment/.env").read_text())
         self.assertEqual(wizard.settings["TON_IMAGE"], expected)
         self.assertEqual(env["TON_IMAGE"], expected)
+        self.assertEqual(env["TON_ARTIFACTS_SHA256"], "b" * 64)
         self.assertEqual(json.loads((wizard.root / "migration.json").read_text())["phase"], "verified")
 
-    def test_enter_accepts_amd64_ton_image_on_x86_64(self):
-        self.assert_default_ton_image("x86_64", "amd64")
-
-    def test_enter_accepts_amd64_ton_image_on_amd64(self):
-        self.assert_default_ton_image("AMD64", "amd64")
-
-    def test_enter_accepts_arm64_ton_image_on_aarch64(self):
-        self.assert_default_ton_image("aarch64", "arm64")
-
-    def test_enter_accepts_arm64_ton_image_on_arm64(self):
-        self.assert_default_ton_image("ARM64", "arm64")
+    def test_artifact_verification_failure_leaves_donor_running(self):
+        _, calls, state = self.exercise_wizard(fail_at="artifact-check")
+        self.assertTrue(state["container_running"])
+        self.assertTrue(any(call[-2:] == ["mytonctrl", "check"] for call in calls))
+        self.assertFalse(any(call[:2] == ["docker", "stop"] for call in calls))
 
     def test_fixed_container_name_and_project_keep_artifact_storage_independent(self):
         wizard, calls, _ = self.exercise_wizard()

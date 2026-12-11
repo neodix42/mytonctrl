@@ -12,6 +12,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILES = (ROOT / "compose.yaml", ROOT / "docker/compose.yml")
 ARCHIVE_COMPOSE = ROOT / "docker/compose.archive.yml"
+TRUSTED_TON = {
+    "TON_IMAGE": "ghcr.io/ton-blockchain/ton@sha256:" + "a" * 64,
+    "TON_ARTIFACTS_SHA256": "b" * 64,
+}
 
 
 def compose_available():
@@ -30,6 +34,7 @@ class ComposeStorageTests(unittest.TestCase):
     def render(self, compose_file, host_dir, work_volume="mytonctrl-ton-work"):
         environment = {
             **os.environ,
+            **TRUSTED_TON,
             "MYTONCTRL_ENV_FILE": str(ROOT / ".env.example"),
             "TON_WORK_VOLUME": work_volume,
         }
@@ -56,6 +61,12 @@ class ComposeStorageTests(unittest.TestCase):
         self.assertEqual(set(init["cap_add"]), {"CHOWN", "DAC_OVERRIDE"})
         self.assertEqual(controller["user"], "1000:1000")
         self.assertEqual(controller["cap_drop"], ["ALL"])
+        producer = services["ton-binaries"]
+        self.assertEqual(producer["image"], TRUSTED_TON["TON_IMAGE"])
+        for service in (producer, controller):
+            self.assertEqual(service["environment"]["TON_IMAGE_REF"], TRUSTED_TON["TON_IMAGE"])
+            self.assertEqual(service["environment"]["TON_ARTIFACTS_SHA256"],
+                             TRUSTED_TON["TON_ARTIFACTS_SHA256"])
         self.assertEqual(controller["depends_on"]["ton-work-init"]["condition"],
                          "service_completed_successfully")
 
@@ -97,12 +108,25 @@ class ComposeStorageTests(unittest.TestCase):
                 config = json.loads(result.stdout)
                 self.assertEqual(config["volumes"]["ton-work"]["name"], "existing-ton-work")
 
+    def test_compose_requires_an_approved_artifact_digest(self):
+        for compose_file in COMPOSE_FILES:
+            with self.subTest(compose_file=compose_file.name):
+                result = subprocess.run(
+                    ["docker", "compose", "--env-file", str(ROOT / ".env.example"),
+                     "-f", str(compose_file), "config", "--quiet"],
+                    env={**os.environ, **TRUSTED_TON, "TON_ARTIFACTS_SHA256": ""},
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Set the independently approved TON artifact digest", result.stderr)
+
 
 @unittest.skipUnless(compose_available(), "Docker Compose is not installed")
 class ComposeArchiveTests(unittest.TestCase):
     def test_archive_override_preserves_exporter_mounts_with_each_base(self):
         environment = {
             **os.environ,
+            **TRUSTED_TON,
             "MYTONCTRL_ENV_FILE": str(ROOT / ".env.example"),
         }
         for compose_file in COMPOSE_FILES:
@@ -143,6 +167,7 @@ class ComposeArchiveTests(unittest.TestCase):
             environment = dict(os.environ)
             environment.pop("COMPOSE_FILE", None)
             environment.update(
+                TRUSTED_TON,
                 MYTONCTRL_ENV_FILE=".env",
                 TON_WORK_HOST_DIR=str(host_dir),
             )

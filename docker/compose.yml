@@ -21,11 +21,12 @@ services:
     restart: "no"
 
   ton-binaries:
-    image: ${TON_IMAGE:-ghcr.io/ton-blockchain/ton:latest}
+    image: ${TON_IMAGE:?Set TON_IMAGE to a verified image reference pinned by digest}
     # Publish artifacts only. Never run TON's docker/init.sh.
     entrypoint: ["/bin/sh", "/scripts/export-ton.sh"]
     environment:
-      TON_IMAGE_REF: ${TON_IMAGE:-ghcr.io/ton-blockchain/ton:latest}
+      TON_IMAGE_REF: ${TON_IMAGE}
+      TON_ARTIFACTS_SHA256: ${TON_ARTIFACTS_SHA256:?Set the independently approved TON artifact digest}
     volumes:
       - ton-artifacts:/ton-artifacts
       - ton-scripts:/scripts:ro
@@ -51,6 +52,9 @@ services:
   mytonctrl:
     image: ${MYTONCTRL_IMAGE:-ghcr.io/ton-blockchain/mytonctrl:latest}
     env_file: ${MYTONCTRL_ENV_FILE:-.env}
+    environment:
+      TON_IMAGE_REF: ${TON_IMAGE}
+      TON_ARTIFACTS_SHA256: ${TON_ARTIFACTS_SHA256:?Set the independently approved TON artifact digest}
     user: "1000:1000"
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

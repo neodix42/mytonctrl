@@ -15,17 +15,65 @@ using that same image to copy the script into a shared `ton-scripts` volume.
 unchanged official image with `init.sh` bypassed. It publishes immutable binaries
 to a shared artifact volume and atomically selects `current`. The exporter
 helper exits after copying the script. MyTonCtrl mounts the artifact volume
-read-only, checks its contents and binary architecture, then copies one release
-to a private snapshot under `/run/mytonctrl` before starting.
+read-only, copies the selected release to a private snapshot, and verifies the
+snapshot against the independently configured `TON_ARTIFACTS_SHA256` before
+starting. The digest covers paths, file types, permissions and contents.
 The `status` command shows each image reference instead of a source commit and
-branch. TON's reference is copied into that snapshot, so publishing an updated
-TON image does not change the identity shown by a running controller. Re-exporting
-identical binaries under another tag updates the export metadata for the next
-controller start. Existing native mounts without export metadata show an unknown
-TON image reference.
-It refuses startup if artifacts are missing or their runtime dependencies cannot
-be loaded. The controller image uses Ubuntu 22.04, matching the current official
+branch. TON's reference comes from the pinned deployment setting and is stored
+in the verified snapshot. Native mounts without a configured image reference
+show an unknown TON image reference.
+The controller checks ELF architecture and dependency metadata without executing
+the mounted binaries. The image uses Ubuntu 22.04, matching the current official
 TON runtime, with runtime libraries and diagnostic tools only.
+
+## Obtain the TON artifact digest
+
+`TON_IMAGE` takes the verified registry image reference for your architecture,
+including its `@sha256:…` suffix. `TON_ARTIFACTS_SHA256` takes the 64 lowercase
+hex characters that MyTonCtrl's exporter computes from the files it will use.
+The registry image digest cannot be used as the artifact digest.
+
+To look up the registry digest anonymously from the
+[official TON package](https://github.com/ton-blockchain/ton/pkgs/container/ton),
+replace the example tag and run this with `curl` and `jq`:
+
+```sh
+tag=v2026.11-amd64; token=$(curl --noproxy ghcr.io -fsS 'https://ghcr.io/token?service=ghcr.io&scope=repository:ton-blockchain/ton:pull' | jq -er .token) && curl --noproxy ghcr.io -fsSI -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' "https://ghcr.io/v2/ton-blockchain/ton/manifests/$tag" | awk 'tolower($1) == "docker-content-digest:" {sub(/\r$/, "", $2); print $2; found=1} END {exit !found}'
+```
+
+Append the result after `@` in `TON_IMAGE=ghcr.io/ton-blockchain/ton@sha256:…`.
+The lookup connects directly to GHCR and requests an anonymous pull token.
+The isolated export below uses two locally available images and works from any
+directory.
+
+Get the artifact digest from a trusted operator who measured the same pinned
+TON image, architecture, and archive configuration, or generate it yourself.
+Set `TON_IMAGE` and `MYTONCTRL_IMAGE` in your shell and make those images
+available locally. On a trusted host, run the exporter from the MyTonCtrl
+image against the verified TON image with a disposable mount:
+
+```sh
+(
+  set -eu
+  exporter=$(mktemp)
+  trap 'rm -f "$exporter"' EXIT
+  docker run --rm --pull never --network none --entrypoint /bin/cat \
+    "$MYTONCTRL_IMAGE" /usr/local/lib/mytonctrl/export-ton.sh > "$exporter"
+  chmod 444 "$exporter"
+  docker run --rm --pull never --network none --read-only --entrypoint /bin/sh \
+    --tmpfs /ton-artifacts --env "TON_IMAGE_REF=$TON_IMAGE" \
+    --mount "type=bind,src=$exporter,dst=/export-ton.sh,readonly" \
+    "$TON_IMAGE" /export-ton.sh
+)
+```
+
+Copy the value after `Published TON artifacts:` into
+`TON_ARTIFACTS_SHA256` in `.env`, without a `sha256:` prefix. For an archive node,
+verify the separate downloader and add the same read-only
+`/usr/local/bin/tonutils-storage` bind mount to the second `docker run`.
+Repeat the measurement when you change the TON image, architecture, or archive
+downloader. Keep the trusted value in deployment configuration outside the
+shared artifact volume.
 
 ## Start with Compose
 
@@ -44,13 +92,14 @@ After editing `.env`, start the setup:
 ```sh
 # Edit .env: choose installation options in MYTONCTRL_ARGS.
 # PUBLIC_IP is optional: leave blank to autodetect, or set the advertised IPv4.
-# Pin TON_IMAGE and select your tagged MYTONCTRL_IMAGE.
+# Set the verified TON_IMAGE and approved TON_ARTIFACTS_SHA256 in .env.
 docker compose pull
 docker compose up -d --no-build --pull never
 docker compose logs -f mytonctrl
 docker compose exec mytonctrl mytonctrl
 ```
 
+Use the [approved artifact digest](#obtain-the-ton-artifact-digest) in `.env`.
 The selected controller image tag must have been published by GitHub Actions
 before it can be pulled. For a local build, use the checkout root's `compose.yaml`
 as described in [development setup](../README.docker.md#build-from-a-local-checkout-optional).
@@ -89,14 +138,16 @@ Check mounts and binary dependencies without initializing the node state:
 
 ```sh
 docker run --rm \
+  --env "TON_ARTIFACTS_SHA256=$TON_ARTIFACTS_SHA256" \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts,readonly" \
   "$MYTONCTRL_IMAGE" check
 ```
 
 ## Use an existing TON container's volumes
 
-The controller also accepts the official image's native directories, without
-an export script or metadata. Set `TON_WORK_SOURCE` and `TON_WORK_PATH` and
+The controller also accepts the official image's native directories with
+read-only mounts and the approved artifact digest for their exact paths,
+modes and contents. Set `TON_WORK_SOURCE` and `TON_WORK_PATH` and
 prepare the work storage with the ownership helper from the
 [standalone Docker setup](../README.docker.md#set-up-and-open-the-console).
 UID `1000` needs read access to files and traversal access to directories in
@@ -134,7 +185,8 @@ controller is taking its startup snapshot.
 
 ## Update independently
 
-To publish a newer TON image, change `TON_IMAGE` in `.env`, then:
+To select a newer TON image, update both the verified `TON_IMAGE` and the
+approved `TON_ARTIFACTS_SHA256` in `.env`, then:
 
 ```sh
 docker compose pull ton-binaries
@@ -143,10 +195,10 @@ docker compose run --rm ton-binaries
 
 The running controller keeps its private binaries and Fift resources. Its node
 process and later console commands continue using the old release. To adopt the
-new TON binaries, explicitly restart it:
+new TON binaries and digest, recreate it:
 
 ```sh
-docker compose restart --no-deps mytonctrl
+docker compose up -d --no-deps --no-build --pull never --force-recreate mytonctrl
 ```
 
 Follow the [MyTonCtrl image upgrade](../README.docker.md#upgrade-the-mytonctrl-image)

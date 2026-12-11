@@ -9,6 +9,8 @@ import unittest
 
 
 EXPORT_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "export-ton.sh"
+IMAGE_REF = "ghcr.io/ton-blockchain/ton@sha256:" + "a" * 64
+OTHER_IMAGE_REF = "ghcr.io/ton-blockchain/ton@sha256:" + "b" * 64
 BINARIES = (
     "validator-engine",
     "validator-engine-console",
@@ -32,7 +34,7 @@ class ExportTonTests(unittest.TestCase):
             TON_EXPORT_BIN_DIR=str(self.source / "bin"),
             TON_EXPORT_FIFT_DIR=str(self.source / "fift"),
             TON_EXPORT_SMARTCONT_DIR=str(self.source / "smartcont"),
-            TON_IMAGE_REF="ghcr.io/ton-blockchain/ton:test",
+            TON_IMAGE_REF=IMAGE_REF,
         )
         for directory in ("bin", "fift", "smartcont"):
             (self.source / directory).mkdir(parents=True)
@@ -79,19 +81,15 @@ class ExportTonTests(unittest.TestCase):
         exported_source = release / "smartcont/auto/contract.cpp"
         self.assertEqual(exported_source.stat().st_mode & 0o777, 0o644)
         self.assertEqual(exported_source.parent.stat().st_mode & 0o777, 0o755)
-        self.environment["TON_IMAGE_REF"] = "different-tag-for-same-content"
+        self.environment["TON_IMAGE_REF"] = OTHER_IMAGE_REF
         os.utime(self.source / "bin" / "validator-engine", (1, 1))
-        # Restore the modes left by an older run to check the reuse path.
-        release.chmod(0o700)
-        exported_source.parent.chmod(0o700)
-        exported_source.chmod(0o600)
         self.export()
         self.assertEqual(self.current_release(), release)
         self.assertEqual(release.stat().st_mode & 0o777, 0o755)
         self.assertEqual(exported_source.stat().st_mode & 0o777, 0o644)
         self.assertEqual(exported_source.parent.stat().st_mode & 0o777, 0o755)
         self.assertEqual(binary.stat().st_ino, original_inode)
-        self.assertEqual((release / "image-ref").read_text(), "different-tag-for-same-content\n")
+        self.assertEqual((release / "image-ref").read_text(), OTHER_IMAGE_REF + "\n")
         self.assert_no_staging_files()
 
     def test_separately_supplied_archive_downloader_is_published_with_ton_binaries(self):
@@ -119,16 +117,16 @@ class ExportTonTests(unittest.TestCase):
             [sys.executable, "-c",
              "from pathlib import Path; import sys; from entrypoint import snapshot_artifacts; "
              "root = Path(sys.argv[1]); snapshot_artifacts(tuple(root / name for name in "
-             "('bin', 'fift', 'smartcont')), Path(sys.argv[2]))",
-             str(release), str(active)],
+             "('bin', 'fift', 'smartcont')), root.name, Path(sys.argv[2]), sys.argv[3])",
+             str(release), str(active), IMAGE_REF],
             cwd=EXPORT_SCRIPT.parent, check=True, timeout=15,
         )
-        self.environment["TON_IMAGE_REF"] = "ghcr.io/ton-blockchain/ton:retagged"
+        self.environment["TON_IMAGE_REF"] = OTHER_IMAGE_REF
         self.export()
 
         self.assertEqual(self.current_release(), release)
-        self.assertEqual((release / "image-ref").read_text(), "ghcr.io/ton-blockchain/ton:retagged\n")
-        self.assertEqual((active / "image-ref").read_text(), "ghcr.io/ton-blockchain/ton:test\n")
+        self.assertEqual((release / "image-ref").read_text(), OTHER_IMAGE_REF + "\n")
+        self.assertEqual((active / "image-ref").read_text(), IMAGE_REF + "\n")
         self.assertEqual((active / "bin/validator-engine").read_bytes(),
                          (release / "bin/validator-engine").read_bytes())
 
@@ -146,7 +144,7 @@ class ExportTonTests(unittest.TestCase):
     def test_executable_permissions_are_part_of_release_identity(self):
         self.export()
         old_release = self.current_release()
-        (self.source / "bin" / "validator-engine").chmod(0o750)
+        (self.source / "bin" / "validator-engine").chmod(0o555)
         self.export()
         self.assertNotEqual(self.current_release(), old_release)
         self.assertEqual((old_release / "bin" / "validator-engine").stat().st_mode & 0o777, 0o755)
@@ -159,6 +157,23 @@ class ExportTonTests(unittest.TestCase):
         self.assertIn("missing resource", result.stderr)
         self.assertEqual(self.current_release(), old_release)
         self.assert_no_staging_files()
+
+    def test_approved_digest_prevents_replacing_current_with_modified_artifacts(self):
+        self.export()
+        old_release = self.current_release()
+        self.environment["TON_ARTIFACTS_SHA256"] = old_release.name
+        self.export()
+        (self.source / "bin" / "validator-engine").write_text("different artifact")
+        result = self.export(success=False)
+        self.assertIn("differs from configured TON_ARTIFACTS_SHA256", result.stderr)
+        self.assertEqual(self.current_release(), old_release)
+        self.assert_no_staging_files()
+
+    def test_mutable_image_reference_is_rejected(self):
+        self.environment["TON_IMAGE_REF"] = "ghcr.io/ton-blockchain/ton:latest"
+        result = self.export(success=False)
+        self.assertIn("image reference pinned by SHA-256 digest", result.stderr)
+        self.assertFalse(self.artifacts.exists())
 
     def test_corrupted_existing_release_is_rejected(self):
         self.export()

@@ -41,8 +41,8 @@ current directory. For a full archive liteserver, use
 or Compose files.
 It prepares the setup without installing Docker or starting containers.
 
-Retrieve the newest stable version tags published in GHCR. Each command prints
-one full image reference to copy into `.env` as `TON_IMAGE` or `MYTONCTRL_IMAGE`:
+Retrieve stable version tags published in GHCR. Use the TON tag to identify a
+release and obtain its verified digest. Select a controller release built as UID 1000.
 
 ```sh
 skopeo list-tags docker://ghcr.io/ton-blockchain/ton |
@@ -69,9 +69,9 @@ releases, and select the highest version rather than the most recently built tag
 See the [TON package](https://github.com/ton-blockchain/ton/pkgs/container/ton)
 and [MyTonCtrl package](https://github.com/ton-blockchain/mytonctrl/pkgs/container/mytonctrl).
 
-**Avoid using the `latest` tag for either image.** It can move to another build
-without an explicit version change in your configuration. Pin a version tag or
-digest in `.env`, choose the [data storage](#store-ton-data-on-a-separate-disk),
+Configure the [verified TON artifact digest](#approve-a-ton-artifact-digest)
+and pin the MyTonCtrl image by digest in `.env`. Choose the
+[data storage](#store-ton-data-on-a-separate-disk),
 then [start the containers and open the console](#start-and-open-the-console).
 
 The default `--branch master` selects master assets and
@@ -347,7 +347,8 @@ dump. Pin both images in `.env` and substitute your controller tag for
 `ROOTLESS_TAG` below.
 
 ```dotenv
-TON_IMAGE=ghcr.io/ton-blockchain/ton:v2026.08-amd64
+TON_IMAGE=ghcr.io/ton-blockchain/ton@sha256:APPROVED_IMAGE_DIGEST
+TON_ARTIFACTS_SHA256=APPROVED_ARTIFACT_DIGEST
 MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:ROOTLESS_TAG
 TON_WORK_HOST_DIR=
 MYTONCTRL_ARGS=-m validator -n mainnet -d
@@ -356,9 +357,9 @@ PUBLIC_IP=
 
 Leave `PUBLIC_IP` blank to autodetect the public IPv4 address, or set the address
 the node should advertise. The entrypoint validates it before initialization.
-Avoid `latest`; pin version tags or digests in `TON_IMAGE` and `MYTONCTRL_IMAGE`.
-Run these commands on the host with `skopeo` and `jq` installed to retrieve the
-newest stable published image references, then copy their output into `.env`:
+Use [approved TON image and artifact digests](#approve-a-ton-artifact-digest)
+and pin `MYTONCTRL_IMAGE` by digest. Use these commands to identify published
+release tags before verifying their digests:
 
 ```sh
 skopeo list-tags docker://ghcr.io/ton-blockchain/ton |
@@ -425,7 +426,7 @@ mkdir mytonctrl-archive
 cd mytonctrl-archive
 wget -O install.sh https://raw.githubusercontent.com/ton-blockchain/mytonctrl/master/docker/install.sh
 bash install.sh --archive \
-  --ton-image ghcr.io/ton-blockchain/ton:v2026.08-amd64 \
+  --ton-image ghcr.io/ton-blockchain/ton@sha256:APPROVED_IMAGE_DIGEST \
   --image ghcr.io/ton-blockchain/mytonctrl:ROOTLESS_TAG
 ```
 
@@ -435,6 +436,8 @@ The installer prepares `.env` and `compose.yml`, installs
 release tag before downloading its executable for the host architecture. It sets
 `MYTONCTRL_ARGS=-m liteserver -n mainnet --archive` and `DUMP=false` automatically.
 Compose loads the override and exports the tool with the TON binaries.
+Set the [approved artifact digest](#approve-a-ton-artifact-digest) for the
+combined archive export in `.env` before starting the node.
 Keep all four generated files in the deployment directory for future starts
 and image upgrades.
 
@@ -474,6 +477,20 @@ Verify current block progress as well. These installation settings apply to empt
 storage; changing `.env` does not rebuild missing history in an existing node.
 To retain an existing archive installation, use
 [migration](#migrate-from-ton-docker-ctrl).
+
+## Approve a TON artifact digest
+
+Replace the example tag to look up the official TON image digest anonymously
+from GitHub Container Registry with `curl` and `jq`:
+
+```sh
+tag=v2026.11-amd64; token=$(curl --noproxy ghcr.io -fsS 'https://ghcr.io/token?service=ghcr.io&scope=repository:ton-blockchain/ton:pull' | jq -er .token) && curl --noproxy ghcr.io -fsSI -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' "https://ghcr.io/v2/ton-blockchain/ton/manifests/$tag" | awk 'tolower($1) == "docker-content-digest:" {sub(/\r$/, "", $2); print $2; found=1} END {exit !found}'
+```
+
+Append the result after `@` in `TON_IMAGE=ghcr.io/ton-blockchain/ton@sha256:…`.
+Follow the [artifact digest guide](docker/README.md#obtain-the-ton-artifact-digest)
+to obtain the separate `TON_ARTIFACTS_SHA256` from a trusted operator or generate
+it with an isolated export.
 
 ## Start and open the console
 
@@ -658,9 +675,9 @@ skopeo list-tags docker://ghcr.io/ton-blockchain/ton |
     | "ghcr.io/ton-blockchain/ton:\(.)"'
 ```
 
-Review compatibility with your network and database, then copy the full output
-into `TON_IMAGE` in `.env`, or pin a specific compatible version or digest.
-Avoid `latest`. Pull the selected image and export its binaries:
+Review compatibility with your network and database, then set the verified image
+digest and [approved artifact digest](#approve-a-ton-artifact-digest) in `.env`.
+Pull the selected image and export its binaries:
 
 ```sh
 docker compose pull ton-binaries
@@ -671,11 +688,11 @@ The running controller keeps using its private copy of the previous TON binaries
 and resources. Adopt the newly exported TON release when ready:
 
 ```sh
-docker compose restart --no-deps mytonctrl
+docker compose up -d --no-deps --no-build --pull never --force-recreate mytonctrl
 ```
 
-Every controller start, restart or recreation selects the currently exported
-TON release. Updating `TON_IMAGE` in `.env` alone does not export new binaries.
+The recreated controller receives the new expected digest and verifies the
+exported snapshot before using it.
 
 ## Upgrade the MyTonCtrl image
 
@@ -756,7 +773,8 @@ following shell variables to match your chosen image references and volume
 names in `.env`. Replace the example controller tag with your selected tag.
 
 ```sh
-TON_IMAGE=ghcr.io/ton-blockchain/ton:v2026.08-amd64
+TON_IMAGE=ghcr.io/ton-blockchain/ton@sha256:APPROVED_IMAGE_DIGEST
+TON_ARTIFACTS_SHA256=APPROVED_ARTIFACT_DIGEST
 MYTONCTRL_IMAGE=ghcr.io/ton-blockchain/mytonctrl:ROOTLESS_TAG
 TON_SCRIPTS_VOLUME=mytonctrl-ton-scripts
 TON_ARTIFACTS_VOLUME=mytonctrl-ton-artifacts
@@ -809,6 +827,7 @@ Export TON's binaries and Fift resources using the official image with its
 ```sh
 docker run --rm --pull never --network none --entrypoint /bin/sh \
   --env "TON_IMAGE_REF=$TON_IMAGE" \
+  --env "TON_ARTIFACTS_SHA256=$TON_ARTIFACTS_SHA256" \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts" \
   --mount "type=volume,src=$TON_SCRIPTS_VOLUME,dst=/scripts,readonly" \
   "$TON_IMAGE" /scripts/export-ton.sh
@@ -833,6 +852,7 @@ storage mounted read-write:
 docker run -d --name mytonctrl --pull never --network host \
   --cap-drop ALL --security-opt no-new-privileges \
   --restart unless-stopped --stop-timeout 75 --env-file .env \
+  --env "TON_IMAGE_REF=$TON_IMAGE" \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts,readonly" \
   --mount "$TON_WORK_SOURCE,dst=$TON_WORK_PATH" \
   "$MYTONCTRL_IMAGE"
@@ -861,27 +881,25 @@ upgrade commands below to load a changed image or `.env` file.
 
 ### Upgrade TON independently
 
-Set `TON_IMAGE` to the desired tag or digest in `.env` and in your shell, then
-pull and export it. Check the available tags in the
+Set the verified `TON_IMAGE` and `TON_ARTIFACTS_SHA256` in `.env` and in your
+shell, then pull and export them. Check the available tags in the
 [official TON container package](https://github.com/ton-blockchain/ton/pkgs/container/ton)
 and replace the example release below with your selected tag:
 
 ```sh
-TON_IMAGE=ghcr.io/ton-blockchain/ton:v2026.08-amd64
+TON_IMAGE=ghcr.io/ton-blockchain/ton@sha256:APPROVED_IMAGE_DIGEST
+TON_ARTIFACTS_SHA256=APPROVED_ARTIFACT_DIGEST
 docker pull "$TON_IMAGE"
 docker run --rm --pull never --network none --entrypoint /bin/sh \
   --env "TON_IMAGE_REF=$TON_IMAGE" \
+  --env "TON_ARTIFACTS_SHA256=$TON_ARTIFACTS_SHA256" \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts" \
   --mount "type=volume,src=$TON_SCRIPTS_VOLUME,dst=/scripts,readonly" \
   "$TON_IMAGE" /scripts/export-ton.sh
 ```
 
-The running controller continues using its existing TON binaries. Adopt the
-newly exported release when ready:
-
-```sh
-docker restart mytonctrl
-```
+The running controller continues using its existing TON binaries. Recreate it
+with the controller upgrade commands below to apply the new expected digest.
 
 This keeps the work volume, keys, wallets and downloaded dump data.
 
@@ -907,6 +925,7 @@ docker run --rm --pull never --network none --read-only --workdir / \
   '
 docker run --rm --pull never --network none --entrypoint /bin/sh \
   --env "TON_IMAGE_REF=$TON_IMAGE" \
+  --env "TON_ARTIFACTS_SHA256=$TON_ARTIFACTS_SHA256" \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts" \
   --mount "type=volume,src=$TON_SCRIPTS_VOLUME,dst=/scripts,readonly" \
   "$TON_IMAGE" /scripts/export-ton.sh
@@ -920,6 +939,7 @@ docker run --rm --pull never --network none --read-only --workdir / \
 docker run -d --name mytonctrl --pull never --network host \
   --cap-drop ALL --security-opt no-new-privileges \
   --restart unless-stopped --stop-timeout 75 --env-file .env \
+  --env "TON_IMAGE_REF=$TON_IMAGE" \
   --mount "type=volume,src=$TON_ARTIFACTS_VOLUME,dst=/ton-artifacts,readonly" \
   --mount "$TON_WORK_SOURCE,dst=$TON_WORK_PATH" \
   "$MYTONCTRL_IMAGE"

@@ -813,7 +813,13 @@ class Wizard:
                        'amd64': 'ghcr.io/ton-blockchain/ton:v2026.08-amd64',
                        'aarch64': 'ghcr.io/ton-blockchain/ton:v2026.08-arm64',
                        'arm64': 'ghcr.io/ton-blockchain/ton:v2026.08-arm64'}.get(platform.machine().lower())
-        ton_image = self.image('Official TON image (choose a compatible tag for this host; upgrade separately)', ton_default)
+        base = f'https://raw.githubusercontent.com/ton-blockchain/mytonctrl/{self.branch}'
+        template = download(base + '/.env.example').decode()
+        compose = download(base + '/docker/compose.yml').decode()
+        verify_artifacts = re.search(r'^TON_ARTIFACTS_SHA256=', template, re.MULTILINE)
+        ton_image = self.image(
+            'Official TON image (enter a verified digest reference)' if verify_artifacts else 'Official TON image',
+            None if verify_artifacts else ton_default)
         self.settings.update(MYTONCTRL_IMAGE=controller_image, TON_IMAGE=ton_image,
                              TON_ARTIFACTS_VOLUME=self.storage_id + '-artifacts', TON_SCRIPTS_VOLUME=self.storage_id + '-scripts')
         # Restoring an existing collator must not invoke SetupCollator, which
@@ -823,12 +829,18 @@ class Wizard:
         if probe['core'].get('sendTelemetry') is False:
             args.append('-t')
         self.settings['MYTONCTRL_ARGS'] = shlex.join(args)
-        base = f'https://raw.githubusercontent.com/ton-blockchain/mytonctrl/{self.branch}'
-        template = download(base + '/.env.example').decode()
-        compose = download(base + '/docker/compose.yml').decode()
+        if verify_artifacts:
+            if not re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', ton_image):
+                raise MigrationError('Select a verified TON image reference pinned by digest, then retry.')
+            digest = self.ask('Approved TON artifact SHA-256 for this image and architecture')
+            if not re.fullmatch(r'[0-9a-f]{64}', digest):
+                raise MigrationError('Provide the independently approved TON artifact digest before migration.')
+            self.settings['TON_ARTIFACTS_SHA256'] = digest
         print('\nMigration plan:')
         for key in ('NETWORK', 'MODE', 'PUBLIC_IP', 'VALIDATOR_PORT', 'QUIC_PORT', 'VALIDATOR_CONSOLE_PORT', 'LITESERVER_PORT', 'ARCHIVE_TTL', 'STATE_TTL', 'MYTONCTRL_IMAGE', 'TON_IMAGE', 'TON_WORK_HOST_DIR', 'TON_WORK_VOLUME'):
             print(f'  {key}={self.settings[key]}')
+        if verify_artifacts:
+            print(f"  TON_ARTIFACTS_SHA256={self.settings['TON_ARTIFACTS_SHA256']}")
         print('  Enabled controller modes: ' + ', '.join(name for name, enabled in probe['core']['modes'].items() if enabled))
         if self.settings['MODE'] == 'collator':
             print('  Existing collator identities and registrations will be restored without creating a new collator.')
@@ -859,6 +871,10 @@ class Wizard:
         self.artifact_bytes = sum(int(line.split()[0]) for line in footprint.splitlines())
         if len(footprint.splitlines()) != 3 or self.artifact_bytes <= 0:
             raise MigrationError('Cannot measure the selected TON image artifacts.')
+        if 'TON_ARTIFACTS_SHA256' in self.settings:
+            for service in ('ton-exporter', 'ton-binaries'):
+                self.compose_run(['run', '--rm', '--no-deps', '--pull', 'never', service])
+            self.compose_run(['run', '--rm', '--no-deps', '--pull', 'never', 'mytonctrl', 'check'])
         # Image downloads have already consumed their disk space. Charge only
         # the remaining work, then refresh again after the user's confirmation.
         self.check_space(probe)

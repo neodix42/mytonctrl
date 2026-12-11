@@ -23,20 +23,35 @@ FROM ubuntu:22.04 AS benchmark
 ENV DEBIAN_FRONTEND=noninteractive \
     UV_PYTHON_INSTALL_DIR=/opt/mytonctrl/benchmark/python \
     UV_LINK_MODE=copy \
-    UV_NO_CACHE=1
-COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /uvx /usr/local/bin/
+    UV_NO_CACHE=1 \
+    BENCHMARK_PYTHON_VERSION=3.14.10 \
+    BENCHMARK_VENV=/opt/mytonctrl/benchmark/venv
+COPY --from=docker.io/astral/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && uv python install 3.14 \
-    && uv venv --python 3.14 /opt/mytonctrl/benchmark/venv
+    && uv python install "${BENCHMARK_PYTHON_VERSION}" \
+    && uv venv --managed-python --no-python-downloads --python "${BENCHMARK_PYTHON_VERSION}" "${BENCHMARK_VENV}"
+COPY docker/benchmark-requirements.lock /build/benchmark-requirements.lock
+# Fetch only the locked wheels. The package installation runs without network access.
+RUN benchmark_python="$(uv python find --managed-python --no-python-downloads "${BENCHMARK_PYTHON_VERSION}")" \
+    && "${benchmark_python}" -I -m pip --isolated download --no-cache-dir \
+        --index-url https://pypi.org/simple --only-binary=:all: --no-deps --require-hashes \
+        --dest /wheelhouse -r /build/benchmark-requirements.lock
 ARG TON_BENCHMARK_REVISION=3d478cbde854be03a18ab2a59f8fc3c565cf7d14
 COPY docker/prepare-benchmark.py /build/prepare-benchmark.py
-RUN /opt/mytonctrl/benchmark/venv/bin/python /build/prepare-benchmark.py \
-        /opt/mytonctrl/benchmark/source --revision "${TON_BENCHMARK_REVISION}" \
-    && uv pip install --python /opt/mytonctrl/benchmark/venv/bin/python --only-binary :all: \
+RUN "${BENCHMARK_VENV}/bin/python" /build/prepare-benchmark.py \
+        /opt/mytonctrl/benchmark/source --revision "${TON_BENCHMARK_REVISION}"
+RUN --network=none uv pip install --offline --no-index --find-links /wheelhouse \
+        --python "${BENCHMARK_VENV}/bin/python" --only-binary :all: --no-deps --require-hashes \
+        -r /build/benchmark-requirements.lock \
+    && uv pip install --offline --no-index --no-build-isolation --no-deps \
+        --python "${BENCHMARK_VENV}/bin/python" \
         --editable /opt/mytonctrl/benchmark/source/test/tontester \
-    && /opt/mytonctrl/benchmark/venv/bin/python /opt/mytonctrl/benchmark/source/test/tontester/generate_tl.py \
-    && /opt/mytonctrl/benchmark/venv/bin/python -c 'from contract import WalletV1; from tontester.network import Network; from tontester.zerostate import SimplexConsensusConfig' \
+    && uv pip check --python "${BENCHMARK_VENV}/bin/python" \
+    && "${BENCHMARK_VENV}/bin/python" /opt/mytonctrl/benchmark/source/test/tontester/generate_tl.py \
+    && "${BENCHMARK_VENV}/bin/python" -c 'from contract import WalletV1; from tontester.network import Network; from tontester.zerostate import SimplexConsensusConfig' \
+    && benchmark_python="$(uv python find --managed-python --no-python-downloads "${BENCHMARK_PYTHON_VERSION}")" \
+    && uv pip uninstall --break-system-packages --python "${benchmark_python}" pip \
     && chmod -R a+rX /opt/mytonctrl/benchmark
 
 FROM ubuntu:22.04
@@ -48,7 +63,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/home/validator \
     PATH=/opt/mytonctrl/bin:/opt/mytonctrl/venv/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-venv supervisor ca-certificates curl wget git \
+        python3 python3-venv supervisor ca-certificates curl wget git binutils \
         libatomic1 libstdc++6 libgcc-s1 libssl3 libsodium23 liblz4-1 \
         libjemalloc2 libmicrohttpd12 \
         fio iproute2 plzip pv aria2 rocksdb-tools sysstat iotop \
@@ -60,7 +75,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash validator
 COPY --from=package /wheels /wheels
 COPY --from=benchmark /opt/mytonctrl/benchmark /opt/mytonctrl/benchmark
-COPY --from=benchmark /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
 RUN /opt/mytonctrl/venv/bin/pip install --only-binary=:all: /wheels/*.whl \
     && rm -rf /wheels
 COPY docker/entrypoint.py docker/console.py docker/run-service.py docker/mytonctrl_docker_args.py docker/benchmark.py /usr/local/lib/mytonctrl/
