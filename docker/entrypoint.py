@@ -136,7 +136,9 @@ def mounted(path):
 
 
 def expected_artifact_digest(env):
-    value = env.get("TON_ARTIFACTS_SHA256", "").removeprefix("sha256:")
+    value = env.get("TON_ARTIFACTS_SHA256", "")
+    if value.startswith("sha256:"):
+        value = value[len("sha256:"):]
     if not re.fullmatch(r"[0-9a-f]{64}", value):
         raise ValueError("Set TON_ARTIFACTS_SHA256 to the trusted TON artifact digest (64 lowercase hex characters)")
     return value

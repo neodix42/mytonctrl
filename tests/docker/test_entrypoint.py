@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import importlib.util
 import io
 import json
@@ -348,25 +349,29 @@ class EntrypointTests(unittest.TestCase):
                         return supervisor
                     return installer if "mytoninstaller" in argv else foreground
 
-                with patch.object(entrypoint, "RUNTIME_DIR", str(runtime)), \
-                     patch.object(entrypoint.sys, "argv", ["entrypoint.py", "console", "--cmd", "status"]), \
-                     patch.object(entrypoint, "installation_environment", return_value=env), \
-                     patch.object(entrypoint, "artifact_sources", return_value=()), \
-                     patch.object(entrypoint, "snapshot_artifacts", return_value=self.root / "active"), \
-                     patch.object(entrypoint, "check_binaries"), \
-                     patch.object(entrypoint.os, "getuid", return_value=1000), \
-                     patch.object(entrypoint.os, "getgid", return_value=1000), \
-                     patch.object(entrypoint.os, "environ", {**env, "TON_ARTIFACTS_SHA256": TEST_DIGEST}), \
-                     patch.object(entrypoint.os, "killpg"), \
-                     patch.object(entrypoint.signal, "signal"), \
-                     patch.object(entrypoint, "mounted", return_value=False), \
-                     patch.object(entrypoint, "check_requirements"), \
-                     patch.object(entrypoint, "prepare_layout"), \
-                     patch.object(entrypoint, "global_config"), \
-                     patch.object(entrypoint, "customize_validator", return_value=False), \
-                     patch.object(entrypoint.subprocess, "Popen", side_effect=spawn) as process, \
-                     patch.object(entrypoint.subprocess, "run"), \
-                     patch("mytoninstaller.dump.cleanup_completed_dump", create=True):
+                with ExitStack() as patches:
+                    for mock_patch in (
+                        patch.object(entrypoint, "RUNTIME_DIR", str(runtime)),
+                        patch.object(entrypoint.sys, "argv", ["entrypoint.py", "console", "--cmd", "status"]),
+                        patch.object(entrypoint, "installation_environment", return_value=env),
+                        patch.object(entrypoint, "artifact_sources", return_value=()),
+                        patch.object(entrypoint, "snapshot_artifacts", return_value=self.root / "active"),
+                        patch.object(entrypoint, "check_binaries"),
+                        patch.object(entrypoint.os, "getuid", return_value=1000),
+                        patch.object(entrypoint.os, "getgid", return_value=1000),
+                        patch.object(entrypoint.os, "environ", {**env, "TON_ARTIFACTS_SHA256": TEST_DIGEST}),
+                        patch.object(entrypoint.os, "killpg"),
+                        patch.object(entrypoint.signal, "signal"),
+                        patch.object(entrypoint, "mounted", return_value=False),
+                        patch.object(entrypoint, "check_requirements"),
+                        patch.object(entrypoint, "prepare_layout"),
+                        patch.object(entrypoint, "global_config"),
+                        patch.object(entrypoint, "customize_validator", return_value=False),
+                        patch.object(entrypoint.subprocess, "run"),
+                        patch("mytoninstaller.dump.cleanup_completed_dump", create=True),
+                    ):
+                        patches.enter_context(mock_patch)
+                    process = patches.enter_context(patch.object(entrypoint.subprocess, "Popen", side_effect=spawn))
                     entrypoint.main()
                 installs = [call for call in process.call_args_list if "mytoninstaller" in call.args[0]]
                 self.assertEqual(len(installs), 0 if complete else 1)
